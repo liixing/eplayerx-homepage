@@ -91,11 +91,12 @@ function tmdbApiPath(rawPath: string): string {
   return rawPath;
 }
 
-function cacheControlForRequest(c: Context): string | null {
-  const path = tmdbApiPath(c.req.path);
-  if (path.startsWith("/image/")) return null;
+function isArtworkList(path: string): boolean {
+  return path === "/movie/images" || path === "/tv/images" || path === "/tv/season/images";
+}
 
-  const url = new URL(c.req.url);
+function cacheControlForRequest(c: Context, path: string): string | null {
+  if (path.startsWith("/image/")) return null;
 
   if (
     path === "/find" ||
@@ -105,7 +106,7 @@ function cacheControlForRequest(c: Context): string | null {
     return CACHE.immutable;
   }
 
-  if (/^\/(movie|tv)\/images$/.test(path) || path === "/tv/season/images") {
+  if (isArtworkList(path)) {
     return CACHE.artwork;
   }
 
@@ -154,7 +155,7 @@ function cacheControlForRequest(c: Context): string | null {
   }
 
   if (path.startsWith("/trending/")) {
-    const timeWindow = url.searchParams.get("timeWindow") || "day";
+    const timeWindow = c.req.query("timeWindow");
     return timeWindow === "week" ? CACHE.trendingWeek : CACHE.trendingDay;
   }
 
@@ -169,20 +170,55 @@ function cacheControlForRequest(c: Context): string | null {
   return null;
 }
 
-const pendingResponses = new Map<string, Promise<Response>>();
+type BufferedResponse = { body: ArrayBuffer | null; init: ResponseInit };
+
+async function bufferResponse(response: Response): Promise<BufferedResponse> {
+  const headers = new Headers(response.headers);
+  // Hono applies the current request's CORS headers when assigning its response.
+  headers.delete("Access-Control-Allow-Origin");
+  return {
+    body: response.body ? await response.arrayBuffer() : null,
+    init: { status: response.status, statusText: response.statusText, headers: [...headers] },
+  };
+}
+
+const pendingResponses = new Map<string, Promise<BufferedResponse>>();
+
+function normalizeCacheQuery(query: URLSearchParams, path: string, artwork: boolean) {
+  if (artwork) {
+    // Artwork responses are independent of display-language preferences.
+    for (const key of new Set(query.keys())) {
+      if (key !== "id" && !(path === "/tv/season/images" && key === "seasonNumber")) {
+        query.delete(key);
+      }
+    }
+  } else if (path === "/trending/movie" || path === "/trending/tv" || path === "/trending/all") {
+    const timeWindow = query.getAll("timeWindow");
+    if (timeWindow.length === 1 && (!timeWindow[0] || timeWindow[0] === "day")) {
+      query.delete("timeWindow");
+    }
+    if (path !== "/trending/all") {
+      const page = query.getAll("page");
+      if (page.length === 1 && (!page[0] || page[0] === "1")) query.delete("page");
+      // The homepage sends limit=20, but these routes only paginate with page.
+      query.delete("limit");
+    }
+  }
+}
 
 export async function tmdbCacheMiddleware(c: Context, next: () => Promise<void>) {
   if (c.req.method !== "GET" && c.req.method !== "HEAD") {
     return next();
   }
 
-  const cacheControl = cacheControlForRequest(c);
+  const path = tmdbApiPath(c.req.path);
+  const cacheControl = cacheControlForRequest(c, path);
   if (!cacheControl) {
     return next();
   }
 
   const cache = defaultCache();
-  const path = tmdbApiPath(c.req.path);
+  const artwork = isArtworkList(path);
   const epoch = cacheControl === CACHE.artwork
     ? "20261019-artwork-6h"
     : path === "/tv/on_the_air" ? `${TMDB_CACHE_EPOCH}-artwork-retry-v1`
@@ -194,7 +230,8 @@ export async function tmdbCacheMiddleware(c: Context, next: () => Promise<void>)
     ? "20260930-scrape-localized-matching-v2"
     : path === "/tv/season/details" ? "20260826-season-aggregate-credits" : TMDB_CACHE_EPOCH;
   const cacheUrl = new URL(c.req.url);
-  cacheUrl.searchParams.set("_cache_version", hasMediaLanguages(c) ? `${epoch}-media-languages-v4` : epoch);
+  normalizeCacheQuery(cacheUrl.searchParams, path, artwork);
+  cacheUrl.searchParams.set("_cache_version", !artwork && hasMediaLanguages(c) ? `${epoch}-media-languages-v4` : epoch);
   cacheUrl.searchParams.sort();
   const cacheKey = new Request(cacheUrl, {
     method: "GET",
@@ -203,6 +240,7 @@ export async function tmdbCacheMiddleware(c: Context, next: () => Promise<void>)
     const hit = await cache.match(cacheKey);
     if (hit) {
       const headers = new Headers(hit.headers);
+      headers.delete("Access-Control-Allow-Origin");
       headers.set("Cache-Control", hit.headers.get("Cache-Control") ?? cacheControl);
       return new Response(c.req.method === "HEAD" ? null : hit.body, {
         status: hit.status,
@@ -224,16 +262,18 @@ export async function tmdbCacheMiddleware(c: Context, next: () => Promise<void>)
     job = (async () => {
       await next();
       c.header("Cache-Control", c.res.ok ? (c.res.headers.get("Cache-Control") ?? cacheControl) : "no-store");
+      const response = await bufferResponse(c.res);
       if (cache && c.res.ok && c.res.headers.get("Cache-Control") !== "no-store") {
-        // Keep the shared response until the cache fill finishes, closing the miss window.
-        try { await cache.put(cacheKey, c.res.clone()); } catch { /* Return usable metadata when cache storage fails. */ }
+        try { await cache.put(cacheKey, new Response(response.body, response.init)); } catch { /* Return metadata if cache storage fails. */ }
       }
-      return c.res;
+      return response;
     })();
     pendingResponses.set(cacheKey.url, job);
   }
   try {
-    return (await job).clone();
+    // A Worker response stream belongs to one request. Each waiter gets its own.
+    const { body, init } = await job;
+    c.res = new Response(body, init);
   } finally {
     if (pendingResponses.get(cacheKey.url) === job) pendingResponses.delete(cacheKey.url);
   }
@@ -334,7 +374,7 @@ async function proxyTmdbDiscover(c: Context, path: string) {
 }
 
 // Isolate-local coalescing; successful responses are also cached at the edge.
-const scrapeSearches = new Map<string, Promise<Response>>();
+const scrapeSearches = new Map<string, Promise<BufferedResponse>>();
 
 tmdbApp.get("/search/scrape", async (c) => {
   const query = (c.req.query("query") ?? "").trim().replace(/\s+/g, " ");
@@ -414,11 +454,17 @@ tmdbApp.get("/search/scrape", async (c) => {
         } });
       }
       return Response.json([], { headers: { "Cache-Control": cacheHeader(300, 0) } });
-    })().catch(() => Response.json({ error: "TMDB search unavailable" }, { status: 502, headers: { "Cache-Control": "no-store" } }));
+    })()
+      .catch(() => Response.json({ error: "TMDB search unavailable" }, { status: 502, headers: { "Cache-Control": "no-store" } }))
+      .then(bufferResponse);
     scrapeSearches.set(key, pending);
-    void pending.finally(() => { if (scrapeSearches.get(key) === pending) scrapeSearches.delete(key); });
   }
-  return (await pending).clone();
+  try {
+    const { body, init } = await pending;
+    return new Response(body, init);
+  } finally {
+    if (scrapeSearches.get(key) === pending) scrapeSearches.delete(key);
+  }
 });
 
 tmdbApp.get("/search/keyword", async (c) => {

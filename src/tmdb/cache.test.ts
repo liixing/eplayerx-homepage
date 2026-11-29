@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Hono } from "hono";
+import { cors } from "hono/cors";
 import routes, { tmdbCacheMiddleware } from "./routes.js";
 
 test("artwork lists expire after six hours and bypass old month-long entries", async (t) => {
@@ -27,13 +28,16 @@ test("artwork lists expire after six hours and bypass old month-long entries", a
 		entries.set(stale.href, Response.json({ posters: posters.slice(0, 2) }, {
 			headers: { "Cache-Control": "public, max-age=2592000, s-maxage=2592000" },
 		}));
-		for (let i = 0; i < 2; i++) {
-			const response = await app.request(`/tmdb/${path}`);
+		for (const suffix of ["", "&language=ja-JP", "&posterLanguage=original"]) {
+			const response = await app.request(`/tmdb/${path}${suffix}`);
 			assert.equal(response.headers.get("Cache-Control"), "public, max-age=21600, s-maxage=21600, stale-while-revalidate=3600");
 			assert.deepEqual((await response.json() as any).posters, posters);
 		}
 	}
 	assert.equal(fetch.mock.callCount(), 3, "each list replaces the old cache and reuses the new entry");
+	await app.request("/tmdb/movie/images?id=300147");
+	await app.request("/tmdb/tv/season/images?id=300146&seasonNumber=2");
+	assert.equal(fetch.mock.callCount(), 5, "different titles and seasons keep separate cache entries");
 });
 
 test("cold trending requests share enrichment and versioned entries survive fragment stripping", async (t) => {
@@ -63,13 +67,27 @@ test("cold trending requests share enrichment and versioned entries survive frag
 			? { results: Array.from({ length: 20 }, (_, i) => ({ id: i + 1, original_language: "en" })) }
 			: { id: Number(url.pathname.split("/").at(-1)), images: {}, videos: { results: [] } }, { status });
 	});
-	const app = new Hono(); app.use("/tmdb/*", tmdbCacheMiddleware); app.route("/tmdb", routes);
-	const request = (query: string) => app.request("/tmdb/trending/tv?" + query);
+	const app = new Hono();
+	const allowedOrigins = ["https://eplayerx.com", "https://www.eplayerx.com"];
+	app.use("/tmdb/*", cors({ origin: allowedOrigins }));
+	app.use("/tmdb/*", tmdbCacheMiddleware);
+	app.route("/tmdb", routes);
+	const request = (query: string, origin = "https://other.example") =>
+		app.request("/tmdb/trending/tv?" + query, { headers: { Origin: origin } });
 	entries.set("http://localhost/tmdb/trending/tv?language=en-US&page=1", Response.json({ stale: true }));
-	const responses = await Promise.all([request("language=en-US&page=1"), request("page=1&language=en-US")]);
+	const responses = await Promise.all([
+		request("language=en-US&page=1", allowedOrigins[0]),
+		request("page=1&language=en-US", allowedOrigins[1]),
+		request("language=en-US&timeWindow=day&limit=20"),
+	]);
 	for (const response of responses) assert.equal((await response.json() as { results: unknown[] }).results.length, 20);
-	assert.equal(fetch.mock.callCount(), 21, "two cold lists share the list and 20 details calls");
-	assert.equal((await request("language=en-US&page=1")).status, 200);
+	assert.deepEqual(responses.map(response => response.headers.get("Access-Control-Allow-Origin")), [...allowedOrigins, null]);
+	assert.equal(fetch.mock.callCount(), 21, "equivalent cold lists share the list and 20 details calls");
+	for (const query of ["language=en-US", "language=en-US&timeWindow=day", "language=en-US&page=1&limit=20"]) {
+		const hit = await request(query);
+		assert.equal(hit.status, 200);
+		assert.equal(hit.headers.get("Access-Control-Allow-Origin"), null);
+	}
 	assert.equal(fetch.mock.callCount(), 21);
 	assert.ok([...entries.keys()].some(url => new URL(url).searchParams.has("_cache_version")));
 	status = 503;
