@@ -197,18 +197,21 @@ type ImageEntry = {
 	height?: number;
 };
 
-function bestByVote(items: ImageEntry[]) {
-	return items.length
-		? items.sort((a, b) => (b.vote_average ?? 0) - (a.vote_average ?? 0))[0]
-		: undefined;
-}
-
 export function selectTextlessPoster(posters?: ImageEntry[] | null): string | undefined {
-	const textless = (posters ?? []).filter((poster) =>
-		poster.file_path?.trim() && !poster.iso_639_1 && imageAspectRatio(poster) < 1,
-	);
-	const fullSize = textless.filter((poster) => (poster.width ?? 0) >= 1000);
-	return bestByVote(fullSize.length ? fullSize : textless)?.file_path;
+	let best: ImageEntry | undefined;
+	let bestIsFullSize = false;
+	for (const poster of posters ?? []) {
+		if (!poster.file_path?.trim() || poster.iso_639_1) continue;
+		const portrait = imageAspectRatio(poster) < 1;
+		if (!portrait) continue;
+		const fullSize = (poster.width ?? 0) >= 1000;
+		if (!best || (fullSize && !bestIsFullSize) ||
+			(fullSize === bestIsFullSize && (poster.vote_average ?? 0) > (best.vote_average ?? 0))) {
+			best = poster;
+			bestIsFullSize = fullSize;
+		}
+	}
+	return best?.file_path;
 }
 
 export function hasTextlessPoster(item: { noLogoPoster?: unknown; poster_path?: unknown; hasNoLogoPoster?: unknown }): boolean {
@@ -223,10 +226,6 @@ function imageAspectRatio(image: ImageEntry): number {
 		return image.width / image.height;
 	}
 	return 0;
-}
-
-function isLandscapeLogo(logo: ImageEntry): boolean {
-	return imageAspectRatio(logo) > 1;
 }
 
 const ORIGIN_COUNTRY_LANGUAGES: Record<string, string> = {
@@ -263,6 +262,7 @@ const ORIGIN_COUNTRY_LANGUAGES: Record<string, string> = {
 
 function primaryLanguageCode(raw?: string | null): string | undefined {
 	if (!raw) return undefined;
+	if (/^[a-z]{2}$/.test(raw)) return raw;
 	const trimmed = raw.trim();
 	if (!trimmed) return undefined;
 	return trimmed.replaceAll("_", "-").split("-")[0]?.toLowerCase();
@@ -282,10 +282,6 @@ export function originLanguage(
 	return undefined;
 }
 
-function logoLanguageCode(logo: ImageEntry): string | undefined {
-	return primaryLanguageCode(logo.iso_639_1);
-}
-
 /** App language, then original / origin-country language. Never a random translation. */
 export function pickPreferredLogo(
 	logos: ImageEntry[],
@@ -296,34 +292,30 @@ export function pickPreferredLogo(
 	if (!logos.length) return undefined;
 	const appLanguage = primaryLanguageCode(languageCode) ?? "en";
 	const original = primaryLanguageCode(originalLanguage);
-	const landscape = (items: ImageEntry[]) => items.filter(isLandscapeLogo);
-	const matching = (language: string | undefined) =>
-		logos.filter((logo) => logoLanguageCode(logo) === language);
-	const pick = (items: ImageEntry[]) =>
-		bestByVote(landscape(items)) ?? bestByVote(items);
-
-	if (appLanguage === "zh" && preferredRegion) {
-		const regionMatches = logos.filter(
-			(logo) =>
-				logoLanguageCode(logo) === "zh" && logo.iso_3166_1 === preferredRegion,
-		);
-		const regionHit = pick(regionMatches);
-		if (regionHit) return regionHit;
+	let best: ImageEntry | undefined;
+	let bestPriority = -1;
+	for (const logo of logos) {
+		const language = primaryLanguageCode(logo.iso_639_1);
+		let priority: number;
+		if (language === appLanguage) {
+			const matchesRegion = appLanguage === "zh" && preferredRegion && logo.iso_3166_1 === preferredRegion;
+			priority = matchesRegion ? 6 : 4;
+		} else if (original && language === original) {
+			priority = 2;
+		} else if (language === undefined) {
+			priority = 0;
+		} else {
+			continue;
+		}
+		// Landscape takes precedence over votes within the same language/region.
+		if (imageAspectRatio(logo) > 1) priority++;
+		if (priority > bestPriority ||
+			(priority === bestPriority && (logo.vote_average ?? 0) > (best?.vote_average ?? 0))) {
+			best = logo;
+			bestPriority = priority;
+		}
 	}
-
-	const languages: Array<string | undefined> = [appLanguage];
-	if (original && original !== appLanguage) languages.push(original);
-	languages.push(undefined);
-
-	const seen = new Set<string>();
-	for (const language of languages) {
-		const key = language ?? "";
-		if (seen.has(key)) continue;
-		seen.add(key);
-		const hit = pick(matching(language));
-		if (hit) return hit;
-	}
-	return undefined;
+	return best;
 }
 
 export async function searchTMDB(

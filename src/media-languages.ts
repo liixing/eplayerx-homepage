@@ -22,8 +22,8 @@ export function hasMediaLanguages(c: Context): boolean {
 type Media = Record<string, any>;
 
 /** Normalize snapshot artwork and look up language preferences only when requested. */
-export async function localizeMediaPayload(payload: Media, c: Context, fallbackType?: "movie" | "tv", onArtworkFailure?: () => void): Promise<Media> {
-  const shouldLocalize = hasMediaLanguages(c);
+export async function localizeMediaPayload(payload: unknown, c: Context, fallbackType?: "movie" | "tv", onArtworkFailure?: () => void): Promise<Media> {
+  const lookupLanguage = hasMediaLanguages(c) ? metadataLanguage(c) : undefined;
   const preferences = {
     appLanguage: c.req.query("language") || "en-US",
     metadataLanguage: languagePreference(c.req.query("metadataLanguage")),
@@ -34,8 +34,8 @@ export async function localizeMediaPayload(payload: Media, c: Context, fallbackT
     const type = item.media_type || fallbackType;
     const id = Number(item.tmdbId ?? item.id);
     if (!["movie", "tv"].includes(type) || !Number.isSafeInteger(id) || id <= 0) return item;
-    if (!shouldLocalize) return { ...item, hasNoLogoPoster: hasTextlessPoster(item) };
-    return (await enrichWithImages([{ ...item, id }], metadataLanguage(c), type, preferences, onArtworkFailure))[0];
+    if (!lookupLanguage) return { ...item, hasNoLogoPoster: hasTextlessPoster(item) };
+    return (await enrichWithImages([{ ...item, id }], lookupLanguage, type, preferences, onArtworkFailure))[0];
   }
   async function walk(value: any): Promise<any> {
     if (Array.isArray(value)) {

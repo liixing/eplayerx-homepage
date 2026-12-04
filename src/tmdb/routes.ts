@@ -12,18 +12,13 @@ import trailerPlayback from "./trailer-playback.js";
 import episodeGroups from "./episode-groups.js";
 
 const tmdbApp = new Hono();
-tmdbApp.use("*", async (c, next) => {
-  await next();
-  if (!c.res.ok || !hasMediaLanguages(c)) return;
-  const path = c.req.path;
-  if (path.endsWith("/search/scrape")) return;
-  if (!path.endsWith("/collection/details") && !/\/(popular|top_rated|upcoming|on_the_air|similar|movie_credits|tv_credits)$|\/(trending|discover|search)\//.test(path)) return;
-  const type = path.endsWith("/collection/details") ? "movie" : /\/(movie|movie_credits)(\/|$)/.test(path) ? "movie" : /\/(tv|tv_credits)(\/|$)/.test(path) ? "tv" : undefined;
-  const payload = await c.res.clone().json() as Record<string, unknown>;
-  const onArtworkFailure = path.endsWith("/tv/on_the_air") ? () => c.header("Cache-Control", "no-store") : undefined;
-  const localized = await localizeMediaPayload(payload, c, type, onArtworkFailure);
-  c.res = new Response(JSON.stringify(localized), { status: c.res.status, headers: c.res.headers });
-});
+
+function mediaJson(c: Context, payload: unknown, type?: "movie" | "tv", onArtworkFailure?: () => void) {
+  if (!hasMediaLanguages(c)) return c.json(payload);
+  if (payload === undefined) throw new Error("Missing TMDB response body");
+  return localizeMediaPayload(payload, c, type, onArtworkFailure).then(localized => c.json(localized));
+}
+
 tmdbApp.route("/", trailerRoutes);
 tmdbApp.route("/", trailerPlayback);
 tmdbApp.route("/", episodeGroups);
@@ -367,10 +362,10 @@ async function proxyTmdbDiscover(c: Context, path: string) {
     const top = results.slice(0, 20);
     const rest = results.slice(20);
     const enriched = hasMediaLanguages(c) ? top : await enrichWithImages(top, language, mediaType);
-    return c.json({ ...(data as object), results: [...enriched, ...rest] });
+    return mediaJson(c, { ...(data as object), results: [...enriched, ...rest] }, mediaType);
   }
 
-  return c.json(data);
+  return mediaJson(c, data, mediaType);
 }
 
 // Isolate-local coalescing; successful responses are also cached at the edge.
@@ -483,7 +478,7 @@ tmdbApp.get("/search/keyword", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data?.results);
+  return mediaJson(c, result.data?.results);
 });
 
 tmdbApp.get("/search/person", async (c) => {
@@ -502,7 +497,7 @@ tmdbApp.get("/search/person", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data?.results);
+  return mediaJson(c, result.data?.results);
 });
 
 tmdbApp.get("/genre/tv/list", async (c) => {
@@ -664,7 +659,7 @@ tmdbApp.get("/movie/similar", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "movie");
 });
 
 /** ISO 639-1 only. Regional tags like zh-CN make TMDB drop other languages. */
@@ -790,7 +785,7 @@ tmdbApp.get("/movie/popular", async (c) => {
     return c.json({ error: result.error }, 500);
   }
 
-  return c.json(result.data);
+  return mediaJson(c, result.data, "movie");
 });
 
 tmdbApp.get("/movie/top_rated", async (c) => {
@@ -812,9 +807,9 @@ tmdbApp.get("/movie/top_rated", async (c) => {
     const top = results.slice(0, 20);
     const rest = results.slice(20);
     const enriched = hasMediaLanguages(c) ? top : await enrichWithImages(top, language, "movie");
-    return c.json({ ...result.data, results: [...enriched, ...rest] });
+    return mediaJson(c, { ...result.data, results: [...enriched, ...rest] }, "movie");
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "movie");
 });
 
 tmdbApp.get("/movie/upcoming", async (c) => {
@@ -832,7 +827,7 @@ tmdbApp.get("/movie/upcoming", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "movie");
 });
 
 tmdbApp.get("/collection/details", async (c) => {
@@ -851,7 +846,7 @@ tmdbApp.get("/collection/details", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "movie");
 });
 
 tmdbApp.get("/tv/external_ids", async (c) => {
@@ -985,7 +980,7 @@ tmdbApp.get("/tv/similar", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "tv");
 });
 
 tmdbApp.get("/tv/videos", async (c) => {
@@ -1025,7 +1020,7 @@ tmdbApp.get("/tv/popular", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "tv");
 });
 
 tmdbApp.get("/tv/top_rated", async (c) => {
@@ -1047,14 +1042,15 @@ tmdbApp.get("/tv/top_rated", async (c) => {
     const top = results.slice(0, 20);
     const rest = results.slice(20);
     const enriched = hasMediaLanguages(c) ? top : await enrichWithImages(top, language, "tv");
-    return c.json({ ...result.data, results: [...enriched, ...rest] });
+    return mediaJson(c, { ...result.data, results: [...enriched, ...rest] }, "tv");
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "tv");
 });
 
 tmdbApp.get("/tv/on_the_air", async (c) => {
   const language = metadataLanguage(c, "en");
   const timezone = c.req.query("timezone") || "America/New_York";
+  const markIncomplete = () => c.header("Cache-Control", "no-store");
   const result = await tmdb.GET("/3/tv/on_the_air", {
     params: {
       query: {
@@ -1069,12 +1065,10 @@ tmdbApp.get("/tv/on_the_air", async (c) => {
   if (result.data?.results?.length) {
     const top = (result.data.results as Record<string, unknown>[]).slice(0, 20);
     const rest = (result.data.results as Record<string, unknown>[]).slice(20);
-    const enriched = hasMediaLanguages(c) ? top : await enrichWithImages(top, language, "tv", undefined, () => {
-      c.header("Cache-Control", "no-store");
-    });
-    return c.json({ ...result.data, results: [...enriched, ...rest] });
+    const enriched = hasMediaLanguages(c) ? top : await enrichWithImages(top, language, "tv", undefined, markIncomplete);
+    return mediaJson(c, { ...result.data, results: [...enriched, ...rest] }, "tv", markIncomplete);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "tv", markIncomplete);
 });
 
 tmdbApp.get("/trending/all", async (c) => {
@@ -1094,7 +1088,7 @@ tmdbApp.get("/trending/all", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data);
 });
 
 tmdbApp.get("/trending/movie", async (c) => {
@@ -1121,9 +1115,9 @@ tmdbApp.get("/trending/movie", async (c) => {
     const top = results.slice(0, 20);
     const rest = results.slice(20);
     const enriched = hasMediaLanguages(c) ? top : await enrichWithImages(top, language, "movie");
-    return c.json({ ...result.data, results: [...enriched, ...rest] });
+    return mediaJson(c, { ...result.data, results: [...enriched, ...rest] }, "movie");
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "movie");
 });
 
 tmdbApp.get("/trending/tv", async (c) => {
@@ -1151,9 +1145,9 @@ tmdbApp.get("/trending/tv", async (c) => {
     const top = results.slice(0, 20);
     const rest = results.slice(20);
     const enriched = hasMediaLanguages(c) ? top : await enrichWithImages(top, language, "tv");
-    return c.json({ ...result.data, results: [...enriched, ...rest] });
+    return mediaJson(c, { ...result.data, results: [...enriched, ...rest] }, "tv");
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "tv");
 });
 
 tmdbApp.get("/discover/movie", async (c) => {
@@ -1199,7 +1193,7 @@ tmdbApp.get("/person/movie_credits", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "movie");
 });
 
 tmdbApp.get("/person/tv_credits", async (c) => {
@@ -1218,7 +1212,7 @@ tmdbApp.get("/person/tv_credits", async (c) => {
   if (result.response.status !== 200) {
     return c.json({ error: result.error }, 500);
   }
-  return c.json(result.data);
+  return mediaJson(c, result.data, "tv");
 });
 
 tmdbApp.get("/image/*", async (c) => {

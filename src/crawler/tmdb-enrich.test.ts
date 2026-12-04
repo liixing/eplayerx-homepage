@@ -6,7 +6,29 @@ import {
 	S3Client,
 } from "@aws-sdk/client-s3";
 import { createTmdbClient } from "../tmdb/client.js";
-import { searchTMDB } from "./tmdb-enrich.js";
+import { pickPreferredLogo, searchTMDB, selectTextlessPoster } from "./tmdb-enrich.js";
+
+test("artwork ranking keeps region, dimensions and the first equally rated candidate", () => {
+	const logos = [
+		{ file_path: "/textless", iso_639_1: null, aspect_ratio: 2, vote_average: 10 },
+		{ file_path: "/cn", iso_639_1: "zh", iso_3166_1: "CN", aspect_ratio: 2, vote_average: 10 },
+		{ file_path: "/tw-square", iso_639_1: "zh", iso_3166_1: "TW", aspect_ratio: 1, vote_average: 9 },
+		{ file_path: "/tw-wide-first", iso_639_1: "zh", iso_3166_1: "TW", aspect_ratio: 2, vote_average: 4 },
+		{ file_path: "/tw-wide-tied", iso_639_1: "zh", iso_3166_1: "TW", aspect_ratio: 2, vote_average: 4 },
+	];
+	assert.equal(pickPreferredLogo(logos, "zh-TW", "TW", "en")?.file_path, "/tw-wide-first");
+	assert.equal(pickPreferredLogo(logos, "ja", undefined, "zh")?.file_path, "/cn");
+	assert.equal(pickPreferredLogo(logos, "ja", undefined, "ko")?.file_path, "/textless");
+
+	const posters = [
+		{ file_path: "/small", width: 500, height: 750, vote_average: 10 },
+		{ file_path: "/wide", width: 1200, height: 800, vote_average: 9 },
+		{ file_path: "/large-first", width: 1000, height: 1500, vote_average: 6 },
+		{ file_path: "/large-tied", width: 1000, height: 1500, vote_average: 6 },
+	];
+	assert.equal(selectTextlessPoster(posters), "/large-first");
+	assert.equal(selectTextlessPoster(posters.slice(0, 2)), "/small");
+});
 
 test("country constraints reject same-title imports and survive publish fallbacks", async (t) => {
 	const originalFetch = globalThis.fetch;
