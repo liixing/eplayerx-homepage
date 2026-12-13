@@ -108,6 +108,35 @@ function upstream(
 	return calls;
 }
 
+test("public Android recognition verifies with TMDB without a RevenueCat account", async () => {
+	const calls = upstream();
+	const send = (payload = input, allowed = true) =>
+		app.request(
+			"/recognize/android",
+			{
+				method: "POST",
+				headers: { "CF-Connecting-IP": "192.0.2.1" },
+				body: JSON.stringify(payload),
+			},
+			{
+				OPENAI_API_KEY: env.OPENAI_API_KEY,
+				MEDIA_RECOGNITION_RATE_LIMITER: {
+					limit: async ({ key }: { key: string }) => {
+						assert.equal(key, "media-recognition:192.0.2.1");
+						return { success: allowed };
+					},
+				},
+			},
+		);
+	assert.equal((await send({ ...input, filename: "/private/leak" })).status, 400);
+	assert.equal((await send(input, false)).status, 429);
+	assert.equal(calls.length, 0);
+	const response = await send();
+	assert.equal(response.status, 200);
+	assert.equal(((await response.json()) as any).match.id, 671);
+	assert.equal(calls.filter((call) => call.path === "ai").length, 1);
+});
+
 test("unmatched canonical title is verified by TMDB; caller cannot choose model or prompts", async () => {
 	const calls = upstream();
 	const response = await request();

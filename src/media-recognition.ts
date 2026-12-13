@@ -164,17 +164,20 @@ async function search(
 }
 
 // Dedicated contract: never forward client prompts, model choices, tools or credentials.
-app.post("/recognize", async (c) => {
+app.on("POST", ["/recognize", "/recognize/android"], async (c) => {
+	// Public Android fallback. Keep the original route Pro-only. Both share the IP quota.
+	const android = c.req.path.endsWith("/recognize/android");
 	c.header("Cache-Control", "no-store");
 	// shortcut: RevenueCat IDs are bearer-only; add account/purchase binding for stronger identity guarantees.
 	const userID = /^Bearer ([^\s\x00-\x1f]{1,256})$/.exec(
 		c.req.header("Authorization") ?? "",
 	)?.[1];
-	if (!userID) return c.json({ error: "Pro authorization required" }, 401);
+	if (!android && !userID)
+		return c.json({ error: "Pro authorization required" }, 401);
 	const key = c.env?.OPENAI_API_KEY;
 	const limiter = c.env?.MEDIA_RECOGNITION_RATE_LIMITER;
 	const revenueCatKey = c.env?.REVENUECAT_API_KEY;
-	if (!key || !limiter || !revenueCatKey)
+	if (!key || !limiter || (!android && !revenueCatKey))
 		return c.json({ error: "Media recognition is not configured" }, 503);
 	const ip = c.req.header("CF-Connecting-IP");
 	if (!ip) return c.json({ error: "Missing client address" }, 403);
@@ -233,11 +236,13 @@ app.post("/recognize", async (c) => {
 		c.req.raw.signal,
 		AbortSignal.timeout(25_000),
 	]);
-	try {
-		if (!(await hasMediaPro(userID, revenueCatKey)))
-			return c.json({ error: "Pro entitlement required" }, 403);
-	} catch {
-		return c.json({ error: "Pro verification temporarily unavailable" }, 503);
+	if (!android) {
+		try {
+			if (!(await hasMediaPro(userID!, revenueCatKey!)))
+				return c.json({ error: "Pro entitlement required" }, 403);
+		} catch {
+			return c.json({ error: "Pro verification temporarily unavailable" }, 503);
+		}
 	}
 	let modelStarted = false;
 	try {
