@@ -8,7 +8,7 @@ afterEach(() => {
 });
 process.env.TMDB_API_TOKEN = "test-tmdb-key";
 const env = {
-	OPENAI_API_KEY: "test-server-secret",
+	DEEPSEEK_API_KEY: "test-server-secret",
 	REVENUECAT_API_KEY: "test-revenuecat-key",
 	MEDIA_RECOGNITION_RATE_LIMITER: { limit: async () => ({ success: true }) },
 };
@@ -34,7 +34,7 @@ const answer = {
 	query: candidate.original_title,
 	year: 2001,
 };
-const request = (body: unknown = input, bindings = env) =>
+const request = (body: unknown = input, bindings: object = env) =>
 	app.request(
 		"/recognize",
 		{
@@ -53,7 +53,12 @@ function upstream(
 	result: unknown = answer,
 	options: { duplicate?: boolean; aiStatus?: number; finish?: string } = {},
 ) {
-	const calls: { path: string; body?: any }[] = [];
+	const calls: {
+		path: string;
+		body?: any;
+		url?: string;
+		auth?: string | null;
+	}[] = [];
 	globalThis.fetch = async (resource, init) => {
 		const req = new Request(resource, init);
 		const url = new URL(req.url);
@@ -69,13 +74,17 @@ function upstream(
 					},
 				},
 			});
-		if (url.hostname === "api.openai.com") {
+		if (
+			url.hostname === "api.deepseek.com" ||
+			url.hostname === "api.openai.com"
+		) {
 			const body = (await req.json()) as any;
-			calls.push({ path: "ai", body });
-			assert.equal(
-				req.headers.get("Authorization"),
-				`Bearer ${env.OPENAI_API_KEY}`,
-			);
+			calls.push({
+				path: "ai",
+				body,
+				url: req.url,
+				auth: req.headers.get("Authorization"),
+			});
 			if (options.aiStatus)
 				return new Response("private upstream diagnostic", {
 					status: options.aiStatus,
@@ -119,7 +128,7 @@ test("public Android recognition verifies with TMDB without a RevenueCat account
 				body: JSON.stringify(payload),
 			},
 			{
-				OPENAI_API_KEY: env.OPENAI_API_KEY,
+				DEEPSEEK_API_KEY: env.DEEPSEEK_API_KEY,
 				MEDIA_RECOGNITION_RATE_LIMITER: {
 					limit: async ({ key }: { key: string }) => {
 						assert.equal(key, "media-recognition:192.0.2.1");
@@ -128,13 +137,20 @@ test("public Android recognition verifies with TMDB without a RevenueCat account
 				},
 			},
 		);
-	assert.equal((await send({ ...input, filename: "/private/leak" })).status, 400);
+	assert.equal(
+		(await send({ ...input, filename: "/private/leak" })).status,
+		400,
+	);
 	assert.equal((await send(input, false)).status, 429);
 	assert.equal(calls.length, 0);
 	const response = await send();
 	assert.equal(response.status, 200);
 	assert.equal(((await response.json()) as any).match.id, 671);
 	assert.equal(calls.filter((call) => call.path === "ai").length, 1);
+	assert.equal(
+		calls.find((call) => call.path === "ai")?.body.model,
+		"deepseek-flash",
+	);
 });
 
 test("unmatched canonical title is verified by TMDB; caller cannot choose model or prompts", async () => {
@@ -144,14 +160,73 @@ test("unmatched canonical title is verified by TMDB; caller cannot choose model 
 	const body = (await response.json()) as any;
 	assert.equal(body.match.id, 671);
 	assert.equal(body.match.title, candidate.title);
-	const ai = calls.find((call) => call.path === "ai")!.body;
-	assert.equal(ai.model, "gpt-6-luna");
-	assert.equal(ai.reasoning_effort, "low");
-	assert.equal(ai.store, false);
-	assert.equal(ai.response_format.json_schema.strict, true);
+	const call = calls.find((call) => call.path === "ai")!;
+	assert.equal(call.url, "https://api.deepseek.com/chat/completions");
+	assert.equal(call.auth, `Bearer ${env.DEEPSEEK_API_KEY}`);
+	const ai = call.body;
+	assert.equal(ai.model, "deepseek-flash");
+	assert.deepEqual(ai.thinking, { type: "disabled" });
+	assert.equal(ai.max_tokens, 1024);
+	assert.equal(ai.stream, false);
+	assert.deepEqual(ai.response_format, { type: "json_object" });
+	assert.match(ai.messages[0].content, /JSON.*"candidate_id"/);
+	for (const field of ["reasoning_effort", "max_completion_tokens", "store"])
+		assert.ok(!(field in ai));
 	assert.equal(calls.filter((call) => call.path === "ai").length, 1);
 	assert.equal(response.headers.get("Cache-Control"), "no-store");
 	assert.equal((await request({ ...input, model: "other" })).status, 400);
+});
+
+test("only the recognition provider switch can opt back into OpenAI", async () => {
+	const bindings = {
+		...env,
+		OPENAI_API_KEY: "openai-key",
+		SUBTITLE_TRANSLATION_PROVIDER: "openai",
+	};
+	const calls = upstream();
+	assert.equal((await request(input, bindings)).status, 200);
+	assert.equal(
+		calls.find((call) => call.path === "ai")?.body.model,
+		"deepseek-flash",
+	);
+	const response = await request(input, {
+		...bindings,
+		MEDIA_RECOGNITION_PROVIDER: "openai",
+	});
+	assert.equal(response.status, 200);
+	const call = calls.filter((call) => call.path === "ai").at(-1)!;
+	assert.equal(call.url, "https://api.openai.com/v1/chat/completions");
+	assert.equal(call.auth, "Bearer openai-key");
+	assert.equal(call.body.model, "gpt-6-luna");
+	assert.equal(call.body.reasoning_effort, "low");
+	assert.equal(call.body.store, false);
+	assert.equal(call.body.response_format.json_schema.strict, true);
+	assert.ok(!("thinking" in call.body));
+});
+
+test("invalid configuration and DeepSeek failures never fall back to OpenAI", async () => {
+	const calls = upstream(answer, { aiStatus: 503 });
+	const bindings = { ...env, OPENAI_API_KEY: "openai-key" };
+	for (const config of [
+		{ ...bindings, DEEPSEEK_API_KEY: undefined },
+		{ ...bindings, MEDIA_RECOGNITION_PROVIDER: "unknown" },
+		{ ...env, MEDIA_RECOGNITION_PROVIDER: "openai" },
+	])
+		assert.equal((await request(input, config)).status, 503);
+	assert.equal(calls.length, 0);
+	assert.equal(
+		(
+			await request(input, {
+				...bindings,
+				MEDIA_RECOGNITION_PROVIDER: "deepseek",
+			})
+		).status,
+		502,
+	);
+	assert.deepEqual(
+		calls.filter((call) => call.path === "ai").map((call) => call.url),
+		["https://api.deepseek.com/chat/completions"],
+	);
 });
 
 test("confirmation accepts only an ID from the supplied TMDB candidates", async () => {
@@ -237,7 +312,7 @@ test("explicit regional clues filter same-title candidates before the model choo
 					},
 				},
 			});
-		if (url.hostname === "api.openai.com") {
+		if (url.hostname === "api.deepseek.com") {
 			const body = (await req.json()) as any;
 			const data = JSON.parse(body.messages[1].content);
 			assert.equal(data.candidates.length, 1);
@@ -300,7 +375,7 @@ test("one exact regional match needs no model and survives optional details fail
 					},
 				},
 			});
-		if (url.hostname === "api.openai.com") {
+		if (url.hostname === "api.deepseek.com") {
 			models++;
 			throw new Error("Unnecessary paid request");
 		}
@@ -372,7 +447,7 @@ test("a well-supported movie beats near-year catalog duplicates without a model 
 					},
 				},
 			});
-		if (url.hostname === "api.openai.com") {
+		if (url.hostname === "api.deepseek.com") {
 			models++;
 			throw new Error("Unnecessary model call");
 		}
@@ -421,7 +496,7 @@ test("canonical franchise names are verified through TMDB aliases with one model
 					},
 				},
 			});
-		if (url.hostname === "api.openai.com") {
+		if (url.hostname === "api.deepseek.com") {
 			models++;
 			return Response.json({
 				choices: [
@@ -487,7 +562,7 @@ test("matched items, paths, oversized bodies and missing configuration never rea
 		assert.ok([400, 413].includes((await request(body)).status));
 	}
 	assert.equal(
-		(await request(input, { ...env, OPENAI_API_KEY: "" })).status,
+		(await request(input, { ...env, DEEPSEEK_API_KEY: "" })).status,
 		503,
 	);
 	assert.equal(calls.length, 0);
@@ -500,6 +575,8 @@ test("matched items, paths, oversized bodies and missing configuration never rea
 });
 
 test("upstream failures, truncated and malformed output fail safely without exposing secrets", async () => {
+	upstream({ ...answer, unexpected: "extra" });
+	assert.equal((await request()).status, 502);
 	for (const options of [{ aiStatus: 500 }, { finish: "length" }, {}]) {
 		upstream(
 			options.finish || options.aiStatus ? answer : { confident: true },
@@ -508,7 +585,7 @@ test("upstream failures, truncated and malformed output fail safely without expo
 		const response = await request();
 		assert.equal(response.status, 502);
 		const text = await response.text();
-		assert.ok(!text.includes(env.OPENAI_API_KEY));
+		assert.ok(!text.includes(env.DEEPSEEK_API_KEY));
 		assert.ok(!text.includes("private upstream"));
 	}
 });

@@ -42,7 +42,8 @@ name = "RATINGS_RATE_LIMITER"
 namespace_id = "20261014"
 simple = { limit = 60, period = 60 }
 
-# Paid media recognition uses the existing server-only OPENAI_API_KEY.
+# Both recognition routes use DEEPSEEK_API_KEY by default.
+# Set MEDIA_RECOGNITION_PROVIDER remotely to openai to use OPENAI_API_KEY instead.
 # shortcut: per-location limits reduce abuse, not a global spending cap.
 [[ratelimits]]
 name = "MEDIA_RECOGNITION_RATE_LIMITER"

@@ -8,7 +8,7 @@ afterEach(() => {
 	globalThis.fetch = originalFetch;
 });
 
-test("anonymous and non-Pro callers never reach TMDB or OpenAI", async () => {
+test("anonymous and non-Pro callers never reach TMDB or DeepSeek", async () => {
 	const calls: string[] = [];
 	globalThis.fetch = async (resource) => {
 		const url = new URL(
@@ -27,7 +27,7 @@ test("anonymous and non-Pro callers never reach TMDB or OpenAI", async () => {
 		reason: "unmatched",
 	});
 	const env = {
-		OPENAI_API_KEY: "key",
+		DEEPSEEK_API_KEY: "key",
 		REVENUECAT_API_KEY: "rc",
 		MEDIA_RECOGNITION_RATE_LIMITER: { limit: async () => ({ success: true }) },
 	};
