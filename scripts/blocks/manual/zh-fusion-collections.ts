@@ -1,34 +1,23 @@
-/**
- * Fusion movie franchise collections — zh-CN counterpart of col-5b39a5ceeac6.
- * TMDB token: submission 7cd4b35f311e (@Zemkk).
- *
- * Run: bun run scripts/blocks/manual/zh-fusion-collections.ts
- * Test: LIMIT=3 bun run scripts/blocks/manual/zh-fusion-collections.ts
- */
+// 全球电影系列合集 (col-dcb913b05ac8). Manual refresh only.
+// bun run scripts/blocks/manual/zh-fusion-collections.ts [blockId]
+import { publishBlock } from "../../../src/blocks/publish.js";
+import { franchises } from "../lib/zh-fusion-collections.js";
 
-import { publishFusionTraktCollectionBlocks } from "../lib/publish-fusion-widget.js";
+const target = process.argv[2];
+const limit = process.env.LIMIT ? Number(process.env.LIMIT) : undefined;
+const selected = target
+	? franchises.filter((entry) => entry.blockId === target)
+	: franchises.slice(0, limit);
+if (!selected.length) throw new Error("No matching franchise");
 
-export const SUBMISSION_ID = "7cd4b35f311e";
-export const LANGUAGE = "zh-CN";
-export const SOURCE_URL =
-	"https://raw.githubusercontent.com/djdirty60/Fusion/refs/heads/main/collection/collections.json";
-export const BLOCK_ID_PREFIX = "community-zh-fusion-collections";
-
-const limit = process.env.LIMIT
-	? Number.parseInt(process.env.LIMIT, 10)
-	: undefined;
-
-export const children = await publishFusionTraktCollectionBlocks({
-	submissionId: SUBMISSION_ID,
-	language: LANGUAGE,
-	blockIdPrefix: BLOCK_ID_PREFIX,
-	sourceUrl: SOURCE_URL,
-	limit,
-});
-
-console.log("\nCollection children spec:");
-for (const child of children) {
-	console.log(
-		`${child.blockId} | ${child.label}${child.image ? ` | ${child.image}` : ""}`,
-	);
+for (const { blockId, title, movieIds, poster } of selected) {
+	await publishBlock({
+		submissionId: "7cd4b35f311e",
+		blockId,
+		mediaType: "movie",
+		language: "zh-CN",
+		useTmdbTitle: true,
+		fetchItems: async () =>
+			movieIds.map((tmdbId) => ({ title, tmdbId, fallbackPosterPath: poster })),
+	});
 }

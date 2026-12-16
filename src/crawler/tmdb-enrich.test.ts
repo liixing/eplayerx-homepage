@@ -245,6 +245,7 @@ test("country constraints reject same-title imports and survive publish fallback
 					name: "US show",
 					origin_country: ["US"],
 					overview: "TMDB synopsis",
+					poster_path: "/original.jpg",
 				});
 			if (url.pathname === "/3/tv/3")
 				return Response.json({
@@ -264,15 +265,30 @@ test("country constraints reject same-title imports and survive publish fallback
 			...options,
 			useTmdbTitle: true,
 			fetchItems: async () => [
-				{ title: "Search result", fallbackOverview: "Unused" },
+				{
+					title: "Search result",
+					fallbackOverview: "Unused",
+					fallbackPosterPath: "/unused.jpg",
+				},
 				{ title: "Pinned TV", tmdbId: 3, fallbackOverview: "本地简介" },
-				{ title: "Pinned movie", tmdbId: 4, mediaType: "movie" },
+				{
+					title: "Pinned movie",
+					tmdbId: 4,
+					mediaType: "movie",
+					fallbackPosterPath: "/series.jpg",
+				},
 			],
 		});
 		assert.equal(published.itemCount, 3);
 		assert.equal(uploads.length, 1);
 		const snapshot = JSON.parse(uploads[0]);
 		assert.equal(snapshot.title, "Test block");
+		assert.equal(snapshot.data[0].poster_path, "/original.jpg");
+		assert.equal(snapshot.data[1].poster_path, null);
+		assert.equal(snapshot.data[2].poster_path, "/series.jpg");
+		assert.equal(snapshot.data[2].thumb, "/series.jpg");
+		assert.equal(snapshot.data[2].noLogoPoster, "/series.jpg");
+		assert.equal(snapshot.data[2].hasNoLogoPoster, false);
 		assert.deepEqual(
 			snapshot.data.map((item: { overview: string | null }) => item.overview),
 			["TMDB synopsis", "本地简介", null],

@@ -37,6 +37,8 @@ export interface PublishItem {
 	title: string;
 	/** Localized synopsis when TMDB has none in the requested language. */
 	fallbackOverview?: string;
+	/** TMDB artwork path for a film without a poster, e.g. its collection art. */
+	fallbackPosterPath?: string;
 	/** Extra search queries (e.g. other languages) tried when the title misses. */
 	altTitles?: string[];
 	/** Known TMDB id: skip title search and fetch details directly. */
@@ -261,6 +263,7 @@ async function resolveItem(
 	if (!enriched) return null;
 
 	const { tmdbData, externalIds, imageMeta } = enriched;
+	const fallbackPoster = tmdbData.poster_path ? null : item.fallbackPosterPath;
 	if (
 		searchOptions.requireOriginCountries?.length &&
 		(!item.tmdbId || tmdbData.origin_country?.length) &&
@@ -287,7 +290,7 @@ async function resolveItem(
 		vote_average: tmdbData.vote_average ?? null,
 		...(tmdbData.trailer ? { trailer: tmdbData.trailer } : {}),
 		...(ratings ? { ratings } : {}),
-		poster_path: tmdbData.poster_path ?? null,
+		poster_path: tmdbData.poster_path ?? fallbackPoster ?? null,
 		backdrop_path: tmdbData.backdrop_path ?? null,
 		genre_ids: tmdbData.genre_ids ?? [],
 		media_type: resolved.mediaType,
@@ -298,9 +301,9 @@ async function resolveItem(
 				? item.fallbackOverview
 				: (tmdbData.overview ?? null),
 		tagline: tmdbData.tagline?.trim() || null,
-		thumb: imageMeta.thumb,
+		thumb: imageMeta.thumb ?? fallbackPoster ?? null,
 		logo: imageMeta.logo,
-		noLogoPoster: imageMeta.noLogoPoster,
+		noLogoPoster: imageMeta.noLogoPoster ?? fallbackPoster ?? null,
 		hasNoLogoPoster: imageMeta.hasNoLogoPoster,
 	};
 }

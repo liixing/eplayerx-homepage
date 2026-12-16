@@ -8,30 +8,18 @@
  */
 
 import {
-	fetchFusionTraktCollectionEntries,
-	fusionBlockSuffix,
-} from "../lib/fusion.js";
-import {
 	createCollection,
 	registerHiddenChildren,
 	warmCollectionPreviewR2,
 } from "../lib/register-collection.js";
 
+import { franchises } from "../lib/zh-fusion-collections.js";
+
 const LANGUAGE = "zh-CN";
-const SOURCE_URL =
-	"https://raw.githubusercontent.com/djdirty60/Fusion/refs/heads/main/collection/collections.json";
-const BLOCK_ID_PREFIX = "community-zh-fusion-collections";
 const COLLECTION_TITLE = "全球电影系列合集";
 
-const entries = await fetchFusionTraktCollectionEntries(SOURCE_URL);
-const childEntries = entries.map((entry) => ({
-	blockId: `${BLOCK_ID_PREFIX}-${fusionBlockSuffix(entry.name)}`,
-	title: entry.name,
-	...(entry.imageURL ? { image: entry.imageURL } : {}),
-}));
-
 const { ready, registered, existing } = await registerHiddenChildren(
-	childEntries,
+	franchises,
 	{
 		category: "movie",
 		mediaType: "movie",
@@ -39,7 +27,9 @@ const { ready, registered, existing } = await registerHiddenChildren(
 		strict: true,
 	},
 );
-console.log(`✓ hidden blocks: ${registered} new, ${existing} existing, ${ready.length} ready`);
+console.log(
+	`✓ hidden blocks: ${registered} new, ${existing} existing, ${ready.length} ready`,
+);
 
 const { blockId, itemCount } = await createCollection({
 	title: COLLECTION_TITLE,

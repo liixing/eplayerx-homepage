@@ -8,6 +8,8 @@
  *
  * Run: bun run scripts/blocks/manual/patch-item.ts <blockId> <oldTmdbId:newTmdbId>... [movie|tv] [language]
  * e.g. bun run scripts/blocks/manual/patch-item.ts community-bfi-sight-sound-100 654086:843 4960:11490
+ * --remove=<tmdbId> drops an extra entry. Update registry counts after a size change.
+ * --fallback-poster=/path.jpg supplies a series poster for a single missing poster.
  * (legacy two-arg form "<oldTmdbId> <newTmdbId>" still works)
  */
 
@@ -24,7 +26,7 @@ const TMDB_REQUEST_DELAY_MS = 300;
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const USAGE =
-	"Usage: bun run scripts/blocks/manual/patch-item.ts <blockId> <oldTmdbId:newTmdbId|+tmdbId[@rank]>... [movie|tv] [language]";
+	"Usage: bun run scripts/blocks/manual/patch-item.ts <blockId> <oldTmdbId:newTmdbId|+tmdbId[@rank]|--remove=tmdbId>... [--fallback-poster=/path.jpg] [movie|tv] [language]";
 
 const [blockId, ...rest] = process.argv.slice(2);
 let mediaType: MediaType = "movie";
@@ -32,10 +34,18 @@ let language = "zh-CN";
 const pairs: [number, number][] = [];
 const additions: { tmdbId: number; rank?: number }[] = [];
 const bareIds: number[] = [];
+const removals = new Set<number>();
+let fallbackPoster: string | undefined;
 
 for (const arg of rest) {
 	if (arg === "movie" || arg === "tv") {
 		mediaType = arg;
+	} else if (/^--remove=\d+$/.test(arg)) {
+		removals.add(Number(arg.split("=")[1]));
+	} else if (/^--fallback-poster=\/[A-Za-z0-9]+\.jpg$/.test(arg)) {
+		fallbackPoster = arg.split("=")[1];
+	} else if (arg.startsWith("--")) {
+		throw new Error(USAGE);
 	} else if (/^\+\d+(?:@\d+)?$/.test(arg)) {
 		const [tmdbId, rank] = arg.slice(1).split("@");
 		additions.push({
@@ -56,7 +66,11 @@ if (pairs.length === 0 && bareIds.length === 2) {
 	pairs.push([bareIds[0], bareIds[1]]);
 }
 
-if (!blockId || (pairs.length === 0 && additions.length === 0)) {
+if (
+	!blockId ||
+	!(pairs.length + additions.length + removals.size) ||
+	(fallbackPoster && pairs.length + additions.length !== 1)
+) {
 	console.error(USAGE);
 	process.exit(1);
 }
@@ -81,23 +95,32 @@ async function buildItem(newTmdbId: number): Promise<SnapshotItem> {
 		tvdbId: externalIds.tvdbId,
 		vote_average: tmdbData.vote_average ?? null,
 		...(ratings ? { ratings } : {}),
-		poster_path: tmdbData.poster_path ?? null,
+		poster_path: tmdbData.poster_path ?? fallbackPoster ?? null,
 		backdrop_path: tmdbData.backdrop_path ?? null,
 		genre_ids: tmdbData.genre_ids ?? [],
 		media_type: mediaType,
 		release_date: tmdbData.release_date ?? null,
 		first_air_date: tmdbData.first_air_date ?? null,
 		overview: tmdbData.overview ?? null,
-		thumb: imageMeta.thumb,
+		thumb: imageMeta.thumb ?? fallbackPoster ?? null,
 		logo: imageMeta.logo,
-		noLogoPoster: imageMeta.noLogoPoster,
+		noLogoPoster: imageMeta.noLogoPoster ?? fallbackPoster ?? null,
 		hasNoLogoPoster: imageMeta.hasNoLogoPoster,
 	};
 }
 
 const key = publicKey(blockId);
 const blob = await getSnapshot(key);
-const items = blob.data ?? [];
+const original = blob.data ?? [];
+const items = original.filter((item) => !removals.has(item.tmdbId));
+for (const id of removals) {
+	if (original.filter((item) => item.tmdbId === id).length !== 1) {
+		throw new Error(`Expected exactly one tmdbId ${id} in ${blockId}`);
+	}
+}
+if (items.length + additions.length === 0) {
+	throw new Error("Cannot remove all items from a block");
+}
 
 // Validate all targets exist before any TMDB fetch, so the run is all-or-nothing.
 for (const [oldTmdbId] of pairs) {
