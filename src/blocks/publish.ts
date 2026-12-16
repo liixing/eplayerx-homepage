@@ -35,6 +35,8 @@ const TMDB_REQUEST_DELAY_MS = 300;
 
 export interface PublishItem {
 	title: string;
+	/** Localized synopsis when TMDB has none in the requested language. */
+	fallbackOverview?: string;
 	/** Extra search queries (e.g. other languages) tried when the title misses. */
 	altTitles?: string[];
 	/** Known TMDB id: skip title search and fetch details directly. */
@@ -291,7 +293,10 @@ async function resolveItem(
 		media_type: resolved.mediaType,
 		release_date: tmdbData.release_date ?? null,
 		first_air_date: tmdbData.first_air_date ?? null,
-		overview: tmdbData.overview ?? null,
+		overview:
+			item.fallbackOverview && !tmdbData.overview?.trim()
+				? item.fallbackOverview
+				: (tmdbData.overview ?? null),
 		tagline: tmdbData.tagline?.trim() || null,
 		thumb: imageMeta.thumb,
 		logo: imageMeta.logo,

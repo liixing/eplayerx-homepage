@@ -244,9 +244,15 @@ test("country constraints reject same-title imports and survive publish fallback
 					id: 2,
 					name: "US show",
 					origin_country: ["US"],
+					overview: "TMDB synopsis",
 				});
 			if (url.pathname === "/3/tv/3")
-				return Response.json({ id: 3, name: "Known show", origin_country: [] });
+				return Response.json({
+					id: 3,
+					name: "Known show",
+					origin_country: [],
+					overview: "",
+				});
 			if (url.pathname === "/3/movie/4")
 				return Response.json({ id: 4, title: "Known movie" });
 			if (url.pathname === "/blocks/import-payload")
@@ -258,8 +264,8 @@ test("country constraints reject same-title imports and survive publish fallback
 			...options,
 			useTmdbTitle: true,
 			fetchItems: async () => [
-				{ title: "Search result" },
-				{ title: "Pinned TV", tmdbId: 3 },
+				{ title: "Search result", fallbackOverview: "Unused" },
+				{ title: "Pinned TV", tmdbId: 3, fallbackOverview: "本地简介" },
 				{ title: "Pinned movie", tmdbId: 4, mediaType: "movie" },
 			],
 		});
@@ -267,6 +273,10 @@ test("country constraints reject same-title imports and survive publish fallback
 		assert.equal(uploads.length, 1);
 		const snapshot = JSON.parse(uploads[0]);
 		assert.equal(snapshot.title, "Test block");
+		assert.deepEqual(
+			snapshot.data.map((item: { overview: string | null }) => item.overview),
+			["TMDB synopsis", "本地简介", null],
+		);
 		assert.deepEqual(
 			snapshot.data.map((item: { tmdbId: number; media_type: string }) => [
 				item.tmdbId,
