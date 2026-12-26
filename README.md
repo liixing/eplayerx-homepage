@@ -134,6 +134,8 @@ bun run dev:cf
 
 所有者登录后可在「成员管理」输入编辑者邮箱，再复制登录链接给对方。所有者和受邀编辑者都可以修改单集、整季和整剧的片头、片尾和广告设置。单集设置优先于整季，整季优先于整剧。启用整季标记前需应用 D1 迁移 `0018_playback_timing_seasons.sql`。
 
+社区上报的片尾起点必须位于视频后半段，且距视频结束不超过 10 分钟。此限制同时适用于单点和区间标记。`POST /episode-timings` 拒绝不符合条件的上报，`GET /episode-timings` 忽略不符合条件的历史片尾，保留同一版本的片头。后台手动设置的片尾不受此限制。
+
 ## 🧩 EplayerX Blocks（社区自定义首页）
 
 远程 `/crawler/crawl/*` 与 `/crawler/cron/*` 入口需要 `Authorization: Bearer <BLOCKS_ADMIN_PASSWORD>`。

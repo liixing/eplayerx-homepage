@@ -351,7 +351,21 @@ test("one episode endpoint shares ads and markers without crossing episodes", as
 			204,
 		);
 		assert.equal((await post({ kind: "intro", timeMs: 55_000 })).status, 204);
-		assert.equal((await post({ kind: "outro", timeMs: 54_000 })).status, 409);
+		// Even a plausible outro on a short episode must not overlap its intro.
+		const short = { episode: 91, durationMs: 100_000 };
+		assert.equal(
+			(await post({ ...short, kind: "intro", timeMs: 55_000 })).status,
+			204,
+		);
+		assert.equal(
+			(await post({ ...short, kind: "outro", timeMs: 54_000 })).status,
+			409,
+		);
+		assert.equal(
+			(await post({ ...short, kind: "outro", startMs: 50_000, endMs: 90_000 }))
+				.status,
+			409,
+		);
 		statements = 0;
 		assert.deepEqual(await (await get(query)).json(), {
 			markers: { introEndMs: 55_000, outroStartMs: 1_950_000 },
@@ -426,9 +440,56 @@ test("one episode endpoint shares ads and markers without crossing episodes", as
 		]) {
 			assert.equal((await post(fields)).status, 400);
 		}
+		for (const fields of [
+			{ timeMs: 223_065, durationMs: 4_379_125 },
+			{ startMs: 223_065, endMs: 4_379_125, durationMs: 4_379_125 },
+			{ timeMs: 1_399_999 },
+			{ startMs: 49_999, endMs: 80_000, durationMs: 100_000 },
+		]) {
+			assert.equal((await post({ kind: "outro", ...fields })).status, 400);
+		}
+		// Suppress historical bad reports on both read paths without losing intros.
+		sqlite.exec(`INSERT INTO episode_intro_outro_versions
+			(tmdb_id, season, episode, duration_ms, intro_end_ms, outro_start_ms, outro_end_ms)
+			VALUES (10, 1, 92, 4379125, 35000, 223065, NULL),
+				(10, 1, 93, 4379125, 35000, 223065, 4379125)`);
+		const reported = "tmdbId=10&season=1&durationMs=4379000";
+		assert.deepEqual(await (await get(`${reported}&episode=92&ads=0`)).json(), {
+			markers: { introEndMs: 35_000, outroStartMs: null },
+			ads: null,
+		});
+		assert.deepEqual(
+			await (await get(`${reported}&episode=93&ranges=1`)).json(),
+			{
+				markers: {
+					introStartMs: null,
+					introEndMs: 35_000,
+					outroStartMs: null,
+					outroEndMs: null,
+				},
+				ads: { eligible: true, scanComplete: false, segments: [] },
+			},
+		);
+		// A slightly longer playback version must not invalidate a boundary report.
 		assert.equal(
-			(await post({ kind: "outro", startMs: 50_000, endMs: 90_000 })).status,
-			409,
+			(
+				await post({
+					episode: 92,
+					kind: "outro",
+					timeMs: 3_779_125,
+					durationMs: 4_379_125,
+				})
+			).status,
+			204,
+		);
+		assert.deepEqual(
+			await (
+				await get("tmdbId=10&season=1&episode=92&durationMs=4380000&ads=0")
+			).json(),
+			{
+				markers: { introEndMs: 35_000, outroStartMs: 3_779_125 },
+				ads: null,
+			},
 		);
 		const ranges = {
 			introStartMs: 10_000,
@@ -873,6 +934,11 @@ test("one episode endpoint shares ads and markers without crossing episodes", as
 			markers: defaults,
 			ads: confirmedNoAds,
 		});
+		// A manual series rule still wins even outside the community window.
+		assert.deepEqual(
+			await (await get(`${reported}&episode=93&ranges=1&ads=0`)).json(),
+			{ markers: defaults, ads: null },
+		);
 		assert.deepEqual(
 			await (await get("tmdbId=10&season=2&episode=1&ranges=1&ads=0")).json(),
 			{ markers: defaults, ads: null },

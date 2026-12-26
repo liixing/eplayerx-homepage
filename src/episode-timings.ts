@@ -20,6 +20,7 @@ type Markers = {
 type TimingRow = Markers & {
 	introRank: number;
 	outroRank: number;
+	reportDurationMs: number | null;
 	eligible: number | null;
 	confirmedNoAds: number;
 	scanComplete: number;
@@ -35,6 +36,7 @@ const maxTime = 28_800_000;
 const durationTolerance = 5000;
 const markerDurationTolerance = 10_000; // Same as TODB's runtime match tolerance.
 const markerColumns = `
+	m.duration_ms AS reportDurationMs,
 	CASE WHEN e.intro_end_ms IS NOT NULL THEN e.intro_start_ms
 		WHEN t.intro_end_ms IS NOT NULL THEN t.intro_start_ms
 		WHEN d.intro_end_ms IS NOT NULL THEN d.intro_start_ms ELSE m.intro_start_ms END AS introStartMs,
@@ -79,16 +81,26 @@ const markerSource = `FROM requested r
 	LEFT JOIN playback_timing_rules t ON t.tmdb_id = r.tmdb_id AND t.season = r.season AND t.episode = 0
 	LEFT JOIN playback_timing_rules d ON d.tmdb_id = r.tmdb_id AND d.season = -1 AND d.episode = 0`;
 
-function markerPayload(
-	row: (Markers & Pick<TimingRow, "introRank" | "outroRank">) | null,
-	supportsRanges: boolean,
-) {
+function validCommunityOutro(start: number, duration: number) {
+	return start >= duration / 2 && duration - start <= 600_000;
+}
+
+function markerPayload(row: TimingRow | null, supportsRanges: boolean) {
 	const markers = {
 		introStartMs: row?.introStartMs ?? null,
 		introEndMs: row?.introEndMs ?? null,
 		outroStartMs: row?.outroStartMs ?? null,
 		outroEndMs: row?.outroEndMs ?? null,
 	};
+	// Check older reports against their own runtime, leaving manual rules intact.
+	if (
+		row?.outroRank === 0 &&
+		row.reportDurationMs !== null &&
+		markers.outroStartMs !== null &&
+		!validCommunityOutro(markers.outroStartMs, row.reportDurationMs)
+	) {
+		markers.outroStartMs = markers.outroEndMs = null;
+	}
 	if (
 		row &&
 		markers.introEndMs !== null &&
@@ -422,6 +434,7 @@ app.post(
 				if (
 					duration === undefined ||
 					point >= duration ||
+					(!intro && !validCommunityOutro(point, duration)) ||
 					(end !== undefined && end > duration)
 				) {
 					return c.json({ error: "Invalid marker duration" }, 400);
