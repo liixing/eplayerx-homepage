@@ -7,6 +7,8 @@
  * collection is resolved from D1 and dropped when the binding or row is missing.
  */
 
+import type { Context } from "hono";
+import { defaultCache, putCached, reportCache, runInBackground } from "../edge-cache.js";
 import { getCommunityBlocksByIds } from "../blocks/storage.js";
 import {
 	COLLECTION_PRESET,
@@ -83,6 +85,7 @@ export interface HomeConfigV2Options {
 	language: string;
 	timezone: string;
 	db?: D1Database;
+	context?: Context;
 }
 
 export interface HomeConfigV2 {
@@ -698,23 +701,53 @@ function parseDecadesCollection(
 async function resolveDecadesCollection(
 	db: D1Database | undefined,
 	language: string,
+	c?: Context,
 ): Promise<CollectionBlock | null> {
 	if (!db) return null;
+
+	// Share only the validated D1 JSON. Localize a fresh copy for each request.
+	const started = Date.now();
+	const cache = defaultCache();
+	const key = c && cache ? new Request(new URL(
+		`/home/config/v2?_decades=${DECADES_COLLECTION_ID}`, c.req.url,
+	)) : undefined;
+	if (cache && key && c) {
+		try {
+			const hit = await cache.match(key);
+			const block = hit && parseDecadesCollection(DECADES_COLLECTION_ID, await hit.text(), language);
+			if (block) {
+				reportCache(c, "HIT", started);
+				return block;
+			}
+		} catch {
+			// A cache failure must not hide the collection.
+		}
+	}
 
 	try {
 		const rows = await getCommunityBlocksByIds(db, [DECADES_COLLECTION_ID]);
 		const row = rows.get(DECADES_COLLECTION_ID);
 		if (!row) return null;
-		return parseDecadesCollection(DECADES_COLLECTION_ID, row.block_json, language);
+		const block = parseDecadesCollection(DECADES_COLLECTION_ID, row.block_json, language);
+		if (block && cache && key && c) {
+			const response = new Response(row.block_json, {
+				headers: { "Cache-Control": "public, max-age=60" },
+			});
+			const write = putCached(cache, key, response);
+			if (!runInBackground(c, write)) await write;
+		}
+		return block;
 	} catch {
 		return null;
+	} finally {
+		if (c) reportCache(c, key ? "MISS" : "BYPASS", started);
 	}
 }
 
 export async function createHomeConfigV2(
 	options: HomeConfigV2Options,
 ): Promise<HomeConfigV2> {
-	const decades = await resolveDecadesCollection(options.db, options.language);
+	const decades = await resolveDecadesCollection(options.db, options.language, options.context);
 	const blocks: HomeConfigV2Block[] = [];
 
 	for (const section of createV2BlockTemplates(

@@ -21,6 +21,20 @@ export function hasMediaLanguages(c: Context): boolean {
 
 type Media = Record<string, any>;
 
+// Keep five slots busy without waiting for the slowest request in each group.
+async function mapConcurrent<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  async function run() {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(5, items.length) }, run));
+  return results;
+}
+
 /** Normalize snapshot artwork and look up language preferences only when requested. */
 export async function localizeMediaPayload(payload: unknown, c: Context, fallbackType?: "movie" | "tv", onArtworkFailure?: () => void): Promise<Media> {
   const lookupLanguage = hasMediaLanguages(c) ? metadataLanguage(c) : undefined;
@@ -38,13 +52,7 @@ export async function localizeMediaPayload(payload: unknown, c: Context, fallbac
     return (await enrichWithImages([{ ...item, id }], lookupLanguage, type, preferences, onArtworkFailure))[0];
   }
   async function walk(value: any): Promise<any> {
-    if (Array.isArray(value)) {
-      const items: any[] = [];
-      for (let offset = 0; offset < value.length; offset += 5) {
-        items.push(...await Promise.all(value.slice(offset, offset + 5).map(walk)));
-      }
-      return items;
-    }
+    if (Array.isArray(value)) return mapConcurrent(value, walk);
     if (!value || typeof value !== "object") return value;
     const containsMedia = ["results", "data", "entries", "items", "cast", "crew", "parts", "children"].some(key => value[key] && typeof value[key] === "object");
     if (!containsMedia && (value.tmdbId || value.id) && (value.media_type || fallbackType) && !(value.networkId || value.languageName)) return localize(value);
@@ -92,6 +100,59 @@ type ImageEntry = {
   height?: number;
 };
 
+type ArtworkDetails = TrailerDetails & {
+  images?: { logos?: ImageEntry[]; posters?: ImageEntry[]; backdrops?: ImageEntry[] };
+  title?: string;
+  name?: string;
+  overview?: string;
+  tagline?: string;
+  origin_country?: string[];
+  production_countries?: { iso_3166_1?: string }[];
+};
+
+// Isolate-local only. Cache complete TMDB source data, never ranked artwork,
+// client-specific fields, ratings, failed lookups, or request-owned streams.
+const artworkCache = new Map<string, { expires: number; json: string }>();
+let artworkCharacters = 0;
+
+function evictArtwork(key: string) {
+  const entry = artworkCache.get(key);
+  if (entry) {
+    artworkCharacters -= entry.json.length;
+    artworkCache.delete(key);
+  }
+}
+
+async function artworkDetails(type: "movie" | "tv", id: number, query: {
+  language: string; append_to_response: string; include_image_language: string; include_video_language: string;
+}): Promise<ArtworkDetails | undefined> {
+  const key = JSON.stringify([type, id, query]);
+  const cached = artworkCache.get(key);
+  if (cached && cached.expires > Date.now()) return JSON.parse(cached.json);
+  if (cached) evictArtwork(key);
+
+  const result = type === "tv"
+    ? await tmdb.GET(`/3/tv/${id}`, { params: { path: { series_id: id }, query } })
+    : await tmdb.GET(`/3/movie/${id}`, { params: { path: { movie_id: id }, query } });
+  if (result.response.status !== 200) return undefined;
+  const data = result.data as ArtworkDetails | undefined;
+  if (data?.id === id && Array.isArray(data.images?.posters) && Array.isArray(data.images?.logos)
+      && Array.isArray(data.images?.backdrops) && Array.isArray(data.videos?.results)) {
+    const { title, name, overview, tagline, original_language, origin_country, production_countries, images, videos } = data;
+    const json = JSON.stringify({ id, title, name, overview, tagline, original_language, origin_country, production_countries, images, videos });
+    // Bound both total memory and entry count. Another request may have filled this key.
+    if (json.length <= 196_608 && key.length <= 512) {
+      evictArtwork(key);
+      while (artworkCache.size >= 128 || artworkCharacters + json.length > 2_097_152) {
+        evictArtwork(artworkCache.keys().next().value!);
+      }
+      artworkCharacters += json.length;
+      artworkCache.set(key, { expires: Date.now() + 300_000, json });
+    }
+  }
+  return data;
+}
+
 function withCachedRatings(
   item: Record<string, unknown>,
   mediaType: "movie" | "tv",
@@ -129,29 +190,19 @@ export async function enrichWithImages(
         item.original_language as string | undefined, item.origin_country as string[] | undefined,
       ) ?? "en", "en", "null"])].join(","),
       include_video_language: videoLanguages(language, item.original_language as string | undefined) };
-    const imagesPromise = type === "tv"
-      ? tmdb.GET(`/3/tv/${id}`, { params: { path: { series_id: id }, query } })
-      : tmdb.GET(`/3/movie/${id}`, { params: { path: { movie_id: id }, query } });
-
     try {
-      const [imagesResult, cache] = await Promise.all([
-        imagesPromise,
-        ratingsCache,
-      ]);
+      const [details, cache] = await Promise.all([artworkDetails(type, id, query), ratingsCache]);
 
       const withRatings = withCachedRatings(item, type, cache);
-      if (imagesResult.response.status !== 200) {
+      if (!details) {
         onArtworkFailure?.();
         return withRatings;
       }
-
-      const details = imagesResult.data as (TrailerDetails & { images?: { logos?: ImageEntry[]; posters?: ImageEntry[]; backdrops?: ImageEntry[] } }) | undefined;
-      if (!details?.images) onArtworkFailure?.();
-      const originDetails = details as Record<string, any> | undefined;
-      const original = originLanguage(originDetails?.original_language ?? item.original_language as string | undefined,
-        [...(originDetails?.origin_country ?? item.origin_country as string[] ?? []),
-          ...(originDetails?.production_countries ?? []).map((country: { iso_3166_1?: string }) => country.iso_3166_1).filter(Boolean)]);
-      const images = await resolveArtworkImages(details?.images, type, id, original, query.include_image_language);
+      if (!details.images) onArtworkFailure?.();
+      const original = originLanguage(details.original_language ?? item.original_language as string | undefined,
+        [...(details.origin_country ?? item.origin_country as string[] ?? []),
+          ...(details.production_countries ?? []).map(country => country.iso_3166_1).filter((code): code is string => !!code)]);
+      const images = await resolveArtworkImages(details.images, type, id, original, query.include_image_language);
 
       const logos = (images?.logos ?? []) as ImageEntry[];
       const logo = pickPreferredLogo(
@@ -171,7 +222,7 @@ export async function enrichWithImages(
         (item.backdrop_path as string | undefined) ||
         (item.poster_path as string | undefined);
 
-      const trailer = details?.videos ? await resolveTrailerCandidates(details, language, type, query.include_video_language).catch(() => undefined) : undefined;
+      const trailer = details.videos ? await resolveTrailerCandidates(details, language, type, query.include_video_language).catch(() => undefined) : undefined;
       const next: Record<string, unknown> = {
         ...withRatings,
         logo,
@@ -180,17 +231,16 @@ export async function enrichWithImages(
         thumb,
         ...(trailer ? { trailer } : {}),
       };
-      next.tagline = (details as { tagline?: string } | undefined)?.tagline?.trim() || undefined;
+      next.tagline = details.tagline?.trim() || undefined;
       const resolve = (value?: string) => value === "original" ? original || artworkLanguage : value || artworkLanguage;
       const region = (tag: string) => /^zh/i.test(tag) ? (/hant|tw|hk|mo/i.test(tag) ? "TW" : "CN") : undefined;
-      if (preferences?.metadataLanguage && details) {
-        const localized = details as Record<string, any>;
-        const title = localized.title || localized.name;
+      if (preferences?.metadataLanguage) {
+        const title = details.title || details.name;
         if (title) {
           if ("name" in item) next.name = title;
           if ("title" in item || !("name" in item)) next.title = title;
         }
-        if (localized.overview) next.overview = localized.overview;
+        if (details.overview) next.overview = details.overview;
       }
       if (preferences) {
         const tag = resolve(preferences.posterLanguage);
@@ -214,12 +264,5 @@ export async function enrichWithImages(
     }
   };
 
-  const CONCURRENCY = 5;
-  const results: Record<string, unknown>[] = [];
-  for (let i = 0; i < items.length; i += CONCURRENCY) {
-    const batch = items.slice(i, i + CONCURRENCY);
-    const batchResults = await Promise.all(batch.map(enrichOne));
-    results.push(...batchResults);
-  }
-  return results;
+  return mapConcurrent(items, enrichOne);
 }

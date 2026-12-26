@@ -200,3 +200,121 @@ test("on-the-air bypasses old entries and caches only completed artwork lookups"
     assert.equal(fetch.mock.callCount(), calls);
   }
 });
+
+test("cache identity follows effective metadata and pagination while preserving real filters", async (t) => {
+  const old = globalThis.caches;
+  t.after(() => Object.defineProperty(globalThis, "caches", { configurable: true, value: old }));
+  const entries = new Map<string, Response>();
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: { default: {
+    match: async (r: Request) => entries.get(r.url)?.clone(),
+    put: async (r: Request, response: Response) => { entries.set(r.url, response); },
+  } } });
+  const app = new Hono();
+  app.use("/tmdb/*", tmdbCacheMiddleware);
+  let calls = 0;
+  app.get("/tmdb/*", c => c.json({ call: ++calls }));
+  const read = async (path: string) => {
+    const res = await app.request("/tmdb/" + path);
+    assert.match(res.headers.get("Server-Timing") ?? "", /^app;dur=\d+$/);
+    return (await res.json() as {call: number}).call;
+  };
+  for (const route of ["movie/top_rated", "tv/popular", "search/keyword", "search/person"]) {
+    const first = await read(route + "?language=en&query=A&page=1&limit=20");
+    assert.equal(await read(route + "?query=A&language=en"), first);
+    assert.notEqual(await read(route + "?query=A&language=en&page=2"), first);
+    assert.notEqual(await read(route + "?query=A&language=en&logoLanguage=original"), first);
+  }
+  const details = await read("movie/details?id=42&language=zh-CN");
+  assert.equal(await read("movie/details?id=42&metadataLanguage=zh-CN&language=en&posterLanguage=original"), details);
+  assert.notEqual(await read("movie/details?id=42&language=en"), details);
+  assert.notEqual(await read("movie/details?id=41&language=zh-CN"), details);
+  assert.notEqual(await read("tv/season/details?id=42&seasonNumber=1"), await read("tv/season/details?id=42&seasonNumber=2"));
+  assert.equal(await read("tv/external_ids?id=42"), await read("tv/external_ids?id=42&language=en&logoLanguage=en"));
+  assert.notEqual(await read("discover/movie?with_genres=1"), await read("discover/movie?with_genres=2"));
+});
+
+test("a slow cache write neither delays responses nor allows duplicate fills", { timeout: 3000 }, async (t) => {
+  const old = globalThis.caches;
+  t.after(() => Object.defineProperty(globalThis, "caches", { configurable: true, value: old }));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let hit: Response | undefined;
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: { default: {
+    match: async () => hit?.clone(),
+    put: async (_r: Request, response: Response) => { await gate; hit = response; },
+  } } });
+  let calls = 0;
+  const app = new Hono();
+  app.use("/tmdb/*", cors({ origin: ["https://a.com", "https://b.com"] }));
+  app.use("/tmdb/*", tmdbCacheMiddleware);
+  app.get("/tmdb/movie/details", c => c.json({ call: ++calls }));
+  const writes: Promise<unknown>[] = [];
+  const request = (origin: string) => app.request("/tmdb/movie/details?id=88", { headers: { Origin: origin } }, {},
+    { props: {}, waitUntil: p => { writes.push(p); }, passThroughOnException() {} });
+  const first = await request("https://a.com");
+  const second = await request("https://b.com");
+  assert.equal(first.headers.get("X-EplayerX-Cache"), "MISS");
+  assert.equal(second.headers.get("X-EplayerX-Cache"), "COALESCED");
+  assert.equal(second.headers.get("Access-Control-Allow-Origin"), "https://b.com");
+  assert.deepEqual(await first.json(), await second.json());
+  assert.equal(writes.length, 1);
+  release();
+  await Promise.all(writes);
+  const third = await request("https://other.com");
+  assert.equal(third.headers.get("X-EplayerX-Cache"), "HIT");
+  assert.equal(third.headers.get("Access-Control-Allow-Origin"), null);
+  assert.equal(hit?.headers.has("Server-Timing"), false);
+  assert.equal(calls, 1);
+});
+
+test("busy charts refresh before expiry without making readers wait or retaining partial data", async (t) => {
+  const old = globalThis.caches;
+  const previousToken = process.env.TMDB_API_TOKEN;
+  process.env.TMDB_API_TOKEN = "test-token";
+  t.after(() => {
+    if (previousToken === undefined) delete process.env.TMDB_API_TOKEN;
+    else process.env.TMDB_API_TOKEN = previousToken;
+    Object.defineProperty(globalThis, "caches", { configurable: true, value: old });
+  });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let age = 500;
+  let entry: Response | undefined;
+  const control = "public, max-age=10800, s-maxage=10800, stale-while-revalidate=3600";
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: { default: {
+    match: async () => entry?.clone() ?? Response.json({ results: [{ id: 1 }] }, {
+      headers: { "Cache-Control": control, Age: String(age) },
+    }),
+    put: async (_r: Request, response: Response) => { entry = response; },
+  } } });
+  let partial = true;
+  const fetch = t.mock.method(globalThis, "fetch", async (input: Request) => {
+    const path = new URL(input.url).pathname;
+    if (path === "/3/trending/movie/day") return Response.json({ results: [{ id: 922, original_language: "en" }] });
+    return partial ? Response.json({}, { status: 503 }) : Response.json({ id: 922, images: {}, videos: { results: [] } });
+  });
+  const app = new Hono();
+  app.use("/tmdb/*", tmdbCacheMiddleware);
+  app.route("/tmdb", routes);
+  const writes: Promise<unknown>[] = [];
+  const read = async () => {
+    const res = await app.request("/tmdb/trending/movie?language=zh-CN", {}, {},
+      { props: {}, waitUntil: p => { writes.push(p); }, passThroughOnException() {} });
+    assert.equal(res.headers.get("Cache-Control"), control);
+    return (await res.json() as any).results[0].id;
+  };
+  assert.equal(await read(), 1);
+  assert.equal(fetch.mock.callCount(), 0);
+  age = 10770;
+  assert.deepEqual(await Promise.all([read(), read()]), [1, 1]);
+  assert.equal(writes.length, 1);
+  await Promise.all(writes);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(entry, undefined);
+  now += 61_000;
+  partial = false;
+  assert.equal(await read(), 1);
+  await Promise.all(writes);
+  assert.equal(await read(), 922);
+  assert.equal(fetch.mock.callCount(), 4);
+});

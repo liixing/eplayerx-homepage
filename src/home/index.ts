@@ -47,6 +47,7 @@ app.get("/config/v2", async (c) => {
 		configureHomeLanguages(await createHomeConfigV2({
 			...resolveConfigRequest(c),
 			db: c.env?.DB,
+			context: c,
 		}), c),
 	);
 });

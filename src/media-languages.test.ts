@@ -315,3 +315,51 @@ test("collection preview headings stay in App language while nested media change
   assert.equal(data.children.monday.data[0].title, "日本語の作品名");
   assert.equal(preview.children.monday.data[0].title, "Saved title");
 });
+
+test("enrichment fills free slots immediately while preserving input order and the five-request limit", async (t) => {
+  process.env.TMDB_API_TOKEN = "test";
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let active = 0, peak = 0, started = 0;
+  t.mock.method(globalThis, "fetch", async (req: Request) => {
+    const id = Number(new URL(req.url).pathname.split("/").pop());
+    started++;
+    peak = Math.max(peak, ++active);
+    await (id === 1 ? blocked : Promise.resolve());
+    active--;
+    return Response.json({ id, images: {}, tagline: String(id) });
+  });
+  const items = Array.from({ length: 12 }, (_, i) => ({ id: i + 1 }));
+  const job = enrichWithImages(items, "en-US", "movie");
+  await new Promise(resolve => setImmediate(resolve));
+  const beforeRelease = started;
+  release();
+  const results = await job;
+  assert.equal(peak, 5);
+  assert.equal(beforeRelease, 12);
+  assert.deepEqual(results.map(item => item.tagline), items.map(item => String(item.id)));
+});
+
+test("reuse complete artwork across lists without reusing poster choices or list fields", async (t) => {
+  process.env.TMDB_API_TOKEN = "test";
+  let complete = false;
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    id: 90210, original_language: "en", videos: { results: [] },
+    images: complete ? { backdrops: [], logos: [], posters: [
+      { file_path: "/en.jpg", iso_639_1: "en", aspect_ratio: 0.7 },
+      { file_path: "/zh.jpg", iso_639_1: "zh", aspect_ratio: 0.7 },
+    ] } : undefined,
+  }));
+  const request = (posterLanguage: string, title: string, language = "zh-CN") =>
+    enrichWithImages([{ id: 90210, original_language: "en", title }], language, "movie", { appLanguage: "zh-CN", posterLanguage });
+  await request("original", "first");
+  complete = true;
+  assert.equal((await request("original", "second"))[0].poster_path, "/en.jpg");
+  const [third] = await request("zh-CN", "third");
+  assert.equal(third.poster_path, "/zh.jpg");
+  assert.equal(third.title, "third");
+  assert.equal(fetch.mock.callCount(), 2);
+  await request("ja-JP", "fourth");
+  await request("original", "fifth", "zh-TW");
+  assert.equal(fetch.mock.callCount(), 4);
+});

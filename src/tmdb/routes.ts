@@ -1,3 +1,4 @@
+import { defaultCache, putCached, reportCache, runInBackground } from "../edge-cache.js";
 import { withMatchTitles } from "./match-titles.js";
 import { metadataLanguage, hasMediaLanguages, localizeMediaPayload, enrichWithImages } from "../media-languages.js";
 import { Hono, type Context } from "hono";
@@ -69,11 +70,6 @@ const CACHE = {
   /** same query → same results for a long window */
   search: cacheHeader(86_400, 21_600),
 } as const;
-
-function defaultCache(): Cache | null {
-  if (typeof caches === "undefined") return null;
-  return (caches as unknown as { default?: Cache }).default ?? null;
-}
 
 /** Strip the parent mount prefix so matchers work inside `app.route("/tmdb", …)`. */
 function tmdbApiPath(rawPath: string): string {
@@ -179,25 +175,65 @@ async function bufferResponse(response: Response): Promise<BufferedResponse> {
 
 const pendingResponses = new Map<string, Promise<BufferedResponse>>();
 
-function normalizeCacheQuery(query: URLSearchParams, path: string, artwork: boolean) {
-  if (artwork) {
-    // Artwork responses are independent of display-language preferences.
+function normalizeCacheQuery(c: Context, query: URLSearchParams, path: string) {
+  // Only collapse routes whose response does not depend on artwork preferences.
+  const idOnly = isArtworkList(path) || /^\/(movie|tv)\/external_ids$/.test(path) || path === "/tv/episode_groups";
+  const metadataOnly = /^\/(movie|tv)\/(details|credits|videos)$/.test(path)
+    || path === "/person/details" || path === "/tv/season/details" || /^\/genre\/(movie|tv)\/list$/.test(path);
+  if (idOnly || metadataOnly) {
+    const season = path.startsWith("/tv/season/");
     for (const key of new Set(query.keys())) {
-      if (key !== "id" && !(path === "/tv/season/images" && key === "seasonNumber")) {
-        query.delete(key);
-      }
+      if (key !== "id" && !(season && key === "seasonNumber")) query.delete(key);
     }
-  } else if (path === "/trending/movie" || path === "/trending/tv" || path === "/trending/all") {
+    if (metadataOnly) query.set("language", metadataLanguage(c));
+    return false;
+  }
+
+  if (/^\/trending\/(movie|tv|all)$/.test(path)) {
     const timeWindow = query.getAll("timeWindow");
     if (timeWindow.length === 1 && (!timeWindow[0] || timeWindow[0] === "day")) {
       query.delete("timeWindow");
     }
-    if (path !== "/trending/all") {
-      const page = query.getAll("page");
-      if (page.length === 1 && (!page[0] || page[0] === "1")) query.delete("page");
-      // The homepage sends limit=20, but these routes only paginate with page.
-      query.delete("limit");
-    }
+  }
+  // Discover forwards arbitrary filters to TMDB and must keep its original query.
+  if (/^\/trending\/(movie|tv)$|^\/(movie|tv)\/(popular|top_rated)$|^\/search\/(keyword|person)$/.test(path)) {
+    const page = query.getAll("page");
+    if (page.length === 1 && (!page[0] || page[0] === "1")) query.delete("page");
+    query.delete("limit");
+  }
+  return hasMediaLanguages(c);
+}
+
+// Refresh a busy first page during its final fresh minute. Never extend the
+// freshness window or replace a good list with a partial upstream response.
+let nextRefreshAt = 0;
+function refreshExpiringChart(c: Context, path: string, cache: Cache, key: Request, hit: Response, cacheControl: string) {
+  if (c.req.method !== "GET" || Date.now() < nextRefreshAt || pendingResponses.size > 0) return;
+  if (!/^\/(trending\/(tv|movie)|(movie|tv)\/top_rated|tv\/on_the_air)$/.test(path)) return;
+  if ((c.req.query("page") || "1") !== "1") return;
+  const ttl = Number(hit.headers.get("Cache-Control")?.match(/s-maxage=(\d+)/)?.[1]);
+  const age = Number(hit.headers.get("Age"));
+  if (!(age > 0 && ttl > age && ttl - age <= 60)) return;
+
+  const url = new URL(c.req.url);
+  url.pathname = path;
+  const refresh = async () => {
+    const fresh = await tmdbApp.request(url.href);
+    if (!fresh.ok || fresh.headers.get("Cache-Control") === "no-store") return;
+    const body = await fresh.text();
+    const { results } = JSON.parse(body);
+    if (!Array.isArray(results) || !results.length ||
+        !results.every(item => item?.trailer && typeof item.hasNoLogoPoster === "boolean")) return;
+    const headers = new Headers(fresh.headers);
+    headers.set("Cache-Control", cacheControl);
+    await putCached(cache, key, new Response(body, { headers }));
+  };
+  try {
+    const ctx = c.executionCtx;
+    nextRefreshAt = Date.now() + 60_000;
+    ctx.waitUntil(refresh().catch(() => {}));
+  } catch {
+    // Standalone requests without waitUntil skip the optional refresh.
   }
 }
 
@@ -212,8 +248,8 @@ export async function tmdbCacheMiddleware(c: Context, next: () => Promise<void>)
     return next();
   }
 
+  const started = Date.now();
   const cache = defaultCache();
-  const artwork = isArtworkList(path);
   const epoch = cacheControl === CACHE.artwork
     ? "20261019-artwork-6h"
     : path === "/tv/on_the_air" ? `${TMDB_CACHE_EPOCH}-artwork-retry-v1`
@@ -225,22 +261,25 @@ export async function tmdbCacheMiddleware(c: Context, next: () => Promise<void>)
     ? "20260930-scrape-localized-matching-v2"
     : path === "/tv/season/details" ? "20260826-season-aggregate-credits" : TMDB_CACHE_EPOCH;
   const cacheUrl = new URL(c.req.url);
-  normalizeCacheQuery(cacheUrl.searchParams, path, artwork);
-  cacheUrl.searchParams.set("_cache_version", !artwork && hasMediaLanguages(c) ? `${epoch}-media-languages-v4` : epoch);
+  const localized = normalizeCacheQuery(c, cacheUrl.searchParams, path);
+  cacheUrl.searchParams.set("_cache_version", localized ? `${epoch}-media-languages-v4` : epoch);
   cacheUrl.searchParams.sort();
   const cacheKey = new Request(cacheUrl, {
     method: "GET",
   });
   if (cache) {
-    const hit = await cache.match(cacheKey);
+    const hit = await cache.match(cacheKey).catch(() => undefined);
     if (hit) {
+      refreshExpiringChart(c, path, cache, cacheKey, hit, cacheControl);
       const headers = new Headers(hit.headers);
       headers.delete("Access-Control-Allow-Origin");
       headers.set("Cache-Control", hit.headers.get("Cache-Control") ?? cacheControl);
-      return new Response(c.req.method === "HEAD" ? null : hit.body, {
+      c.res = new Response(c.req.method === "HEAD" ? null : hit.body, {
         status: hit.status,
         headers,
       });
+      reportCache(c, "HIT", started);
+      return;
     }
   }
 
@@ -250,28 +289,37 @@ export async function tmdbCacheMiddleware(c: Context, next: () => Promise<void>)
     return;
   }
   let job = pendingResponses.get(cacheKey.url);
+  const status = job ? "COALESCED" : cache ? "MISS" : "BYPASS";
   if (!job) {
     if (pendingResponses.size >= 64) {
       return c.json({ error: "Busy" }, 503, { "Cache-Control": "no-store", "Retry-After": "5" });
     }
+    const release = () => {
+      if (pendingResponses.get(cacheKey.url) === job) pendingResponses.delete(cacheKey.url);
+    };
     job = (async () => {
-      await next();
-      c.header("Cache-Control", c.res.ok ? (c.res.headers.get("Cache-Control") ?? cacheControl) : "no-store");
-      const response = await bufferResponse(c.res);
-      if (cache && c.res.ok && c.res.headers.get("Cache-Control") !== "no-store") {
-        try { await cache.put(cacheKey, new Response(response.body, response.init)); } catch { /* Return metadata if cache storage fails. */ }
+      let writing = false;
+      try {
+        await next();
+        c.header("Cache-Control", c.res.ok ? (c.res.headers.get("Cache-Control") ?? cacheControl) : "no-store");
+        const response = await bufferResponse(c.res);
+        if (cache && c.res.ok && c.res.headers.get("Cache-Control") !== "no-store") {
+          // Keep the buffered result available to waiters until the cache is readable.
+          const write = putCached(cache, cacheKey, new Response(response.body, response.init)).finally(release);
+          writing = runInBackground(c, write);
+          if (!writing) await write;
+        }
+        return response;
+      } finally {
+        if (!writing) release();
       }
-      return response;
     })();
     pendingResponses.set(cacheKey.url, job);
   }
-  try {
-    // A Worker response stream belongs to one request. Each waiter gets its own.
-    const { body, init } = await job;
-    c.res = new Response(body, init);
-  } finally {
-    if (pendingResponses.get(cacheKey.url) === job) pendingResponses.delete(cacheKey.url);
-  }
+  // A Worker response stream belongs to one request. Each waiter gets its own.
+  const { body, init } = await job;
+  c.res = new Response(body, init);
+  reportCache(c, status, started);
 }
 
 function mergeWithoutGenres(upstream: URL, ids: string[]) {
