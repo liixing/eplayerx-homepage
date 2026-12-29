@@ -14,6 +14,7 @@ import {
 	animeGenreBlockId,
 	fetchAnimeGenreEntries,
 } from "../lib/anime-genre.js";
+import { communityCover } from "../lib/community-covers.js";
 import {
 	createCollection,
 	registerHiddenChildren,
@@ -25,11 +26,15 @@ const LANGUAGE = "ar-SA";
 const COLLECTION_TITLE = "Anime";
 
 const entries = await fetchAnimeGenreEntries(ANIME_GENRE_SOURCE_URL);
-const childEntries = entries.map((entry) => ({
-	blockId: animeGenreBlockId(entry.title),
-	title: entry.title.trim(),
-	...(entry.imageURL ? { image: entry.imageURL } : {}),
-}));
+const childEntries = entries.map((entry) => {
+	const blockId = animeGenreBlockId(entry.title);
+	const image = communityCover(blockId) ?? entry.imageURL;
+	return {
+		blockId,
+		title: entry.title.trim(),
+		...(image ? { image } : {}),
+	};
+});
 
 const { ready, registered, existing } = await registerHiddenChildren(
 	childEntries,
@@ -49,7 +54,7 @@ const { blockId, itemCount } = await createCollection({
 	title: COLLECTION_TITLE,
 	category: "anime",
 	mode: "custom",
-	style: "image-portrait",
+	style: "image-landscape",
 	language: LANGUAGE,
 	children: ready,
 });

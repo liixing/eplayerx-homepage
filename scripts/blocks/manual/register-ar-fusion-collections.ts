@@ -9,27 +9,22 @@
 
 import { spawnSync } from "node:child_process";
 import {
-	fetchFusionTraktCollectionEntries,
-	fusionBlockSuffix,
-} from "../lib/fusion.js";
-import {
 	createCollection,
 	registerHiddenChildren,
 	warmCollectionPreviewR2,
 } from "../lib/register-collection.js";
+import { franchises } from "../lib/zh-fusion-collections.js";
 
 const SUBMISSION_ID = "ee34bbaf8ace";
 const LANGUAGE = "ar-SA";
-const SOURCE_URL =
-	"https://raw.githubusercontent.com/djdirty60/Fusion/refs/heads/main/collection/collections.json";
-const BLOCK_ID_PREFIX = "community-ar-fusion-collections";
 const COLLECTION_TITLE = "الشبكات العالمية";
 
-const entries = await fetchFusionTraktCollectionEntries(SOURCE_URL);
-const childEntries = entries.map((entry) => ({
-	blockId: `${BLOCK_ID_PREFIX}-${fusionBlockSuffix(entry.name)}`,
-	title: entry.name,
-	...(entry.imageURL ? { image: entry.imageURL } : {}),
+// Both locales have the same 286 franchises in the same order.
+// Keep the Arabic snapshots and reuse the corresponding R2 posters.
+const childEntries = franchises.map(({ blockId, title, image }) => ({
+	blockId: blockId.replace("community-zh-", "community-ar-"),
+	title,
+	image,
 }));
 
 const { ready, registered, existing } = await registerHiddenChildren(
@@ -41,7 +36,9 @@ const { ready, registered, existing } = await registerHiddenChildren(
 		strict: true,
 	},
 );
-console.log(`✓ hidden blocks: ${registered} new, ${existing} existing, ${ready.length} ready`);
+console.log(
+	`✓ hidden blocks: ${registered} new, ${existing} existing, ${ready.length} ready`,
+);
 
 const { blockId, itemCount } = await createCollection({
 	title: COLLECTION_TITLE,

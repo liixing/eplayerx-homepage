@@ -14,6 +14,7 @@
 
 import { spawnSync } from "node:child_process";
 import type { CollectionStyle } from "../../../src/blocks/types.js";
+import { communityCover } from "../lib/community-covers.js";
 import {
 	fetchFusionAddonWidgetItems,
 	fusionAspectToStyle,
@@ -123,7 +124,10 @@ const TARGETS: WidgetTarget[] = [
 function resolveTargets(): WidgetTarget[] {
 	const raw = (process.env.TARGET ?? "all").toLowerCase().trim();
 	if (raw === "all") return TARGETS;
-	const keys = raw.split(",").map((s) => s.trim()).filter(Boolean);
+	const keys = raw
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean);
 	const found = TARGETS.filter((t) => keys.includes(t.key));
 	if (!found.length) {
 		console.error(
@@ -178,11 +182,14 @@ async function registerTarget(
 	const allTv = children.every((c) => c.mediaType === "tv");
 	const mediaType = allTv ? "tv" : "movie";
 
-	const childEntries = children.map((c) => ({
-		blockId: c.blockId,
-		title: c.label,
-		...(c.image ? { image: c.image } : {}),
-	}));
+	const childEntries = children.map((c) => {
+		const image = communityCover(c.blockId) ?? c.image;
+		return {
+			blockId: c.blockId,
+			title: c.label,
+			...(image ? { image } : {}),
+		};
+	});
 
 	const { ready, registered, existing } = await registerHiddenChildren(
 		childEntries,
@@ -212,7 +219,9 @@ async function registerTarget(
 }
 
 async function processTarget(target: WidgetTarget): Promise<void> {
-	console.log(`\n======== ${target.key}: ${target.title} (${target.submissionId}) ========`);
+	console.log(
+		`\n======== ${target.key}: ${target.title} (${target.submissionId}) ========`,
+	);
 
 	const limit = process.env.LIMIT
 		? Number.parseInt(process.env.LIMIT, 10)
