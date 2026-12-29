@@ -123,6 +123,12 @@ test("one episode endpoint shares ads and markers without crossing episodes", as
 	);
 
 	sqlite.exec(
+		readFileSync(
+			new URL("../migrations/0027_ad_evidence.sql", import.meta.url),
+			"utf8",
+		),
+	);
+	sqlite.exec(
 		`UPDATE ad_scan_requests SET catalog_json = '{"posterPath":"/poster.jpg","year":"2023"}'`,
 	);
 	sqlite.exec(
@@ -235,6 +241,11 @@ test("one episode endpoint shares ads and markers without crossing episodes", as
 				body: JSON.stringify({
 					...key,
 					durationMs: 2_000_000,
+					...(fields.kind === "ad"
+						? { algorithmVersion: 2, evidence: "label", hitCount: 2 }
+						: fields.kind === "ad_scan_complete"
+							? { algorithmVersion: 2 }
+							: {}),
 					...fields,
 				}),
 			},
@@ -310,7 +321,11 @@ test("one episode endpoint shares ads and markers without crossing episodes", as
 		assert.doesNotMatch(adRequestsHTML, /剧中广告|片头广告/);
 		assert.match(adRequestsHTML, /下次检查/);
 		assert.deepEqual(
-			sqlite.query("SELECT * FROM screen_ad_segments").values(),
+			sqlite
+				.query(
+					"SELECT tmdb_id,season,episode,start_ms,end_ms,duration_ms FROM screen_ad_segments",
+				)
+				.values(),
 			[
 				[10, 1, 1, 100000, 120000, 0],
 				[338938, 1, 2, 123580, 130680, 0],
@@ -629,9 +644,76 @@ test("one episode endpoint shares ads and markers without crossing episodes", as
 			);
 		}
 
+		const candidate = {
+			kind: "ad",
+			episode: 92,
+			startMs: 500_000,
+			endMs: 506_000,
+		};
+		const lookup = "tmdbId=10&season=1&episode=92&durationMs=2000000";
+		assert.equal(
+			(
+				await post({
+					...candidate,
+					algorithmVersion: undefined,
+					evidence: undefined,
+					hitCount: undefined,
+				})
+			).status,
+			202,
+		);
+		assert.equal(
+			(
+				await post({
+					kind: "ad_scan_complete",
+					episode: 92,
+					algorithmVersion: undefined,
+				})
+			).status,
+			202,
+		);
+		assert.equal((await post({ ...candidate, hitCount: 1 })).status, 400);
+		assert.equal((await post({ ...candidate, evidence: "brand" })).status, 400);
+		assert.equal((await post({ ...candidate, endMs: 503999 })).status, 422);
+		assert.equal(
+			(await post({ ...candidate, evidence: "promotion", endMs: 505999 }))
+				.status,
+			422,
+		);
+		assert.equal(
+			(
+				await post({
+					...candidate,
+					evidence: "promotion",
+					startMs: 1874000,
+					endMs: 1880000,
+				})
+			).status,
+			422,
+		);
+		assert.deepEqual(await getAdState(lookup), {
+			eligible: true,
+			scanComplete: false,
+			segments: [],
+		});
+		assert.equal(
+			(await post({ ...candidate, evidence: "promotion" })).status,
+			204,
+		);
+		assert.deepEqual(
+			sqlite
+				.query(
+					"SELECT algorithm_version,evidence,hit_count FROM screen_ad_segments WHERE episode=92",
+				)
+				.values(),
+			[[2, "promotion", 2]],
+		);
+		assert.deepEqual(await getAdSegments(lookup), [
+			{ startMs: 500000, endMs: 506000 },
+		]);
 		for (const [episode, startMs, endMs] of [
 			[5, 0, 240_000],
-			[6, 500_000, 500_100],
+			[6, 500_000, 504_000],
 			[7, 1_900_000, 2_000_000],
 		]) {
 			assert.equal(
@@ -711,7 +793,7 @@ test("one episode endpoint shares ads and markers without crossing episodes", as
 		);
 		// A catalog refresh follows the same matching policy as a cached lookup.
 		sqlite.exec(
-			"INSERT INTO screen_ad_segments VALUES (13, 1, 1, 100000, 125000, 2000000), (13, 1, 1, 200000, 225000, 2000000)",
+			"INSERT INTO screen_ad_segments (tmdb_id,season,episode,start_ms,end_ms,duration_ms) VALUES (13, 1, 1, 100000, 125000, 2000000), (13, 1, 1, 200000, 225000, 2000000)",
 		);
 		assert.deepEqual(
 			await getAdSegments("tmdbId=13&season=1&episode=1&durationMs=2000500"),

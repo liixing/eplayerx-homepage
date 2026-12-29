@@ -32,6 +32,7 @@ type TimingRow = Markers & {
 
 const app = new Hono<Env>();
 const scope = "tmdb_id = ? AND season = ? AND episode = ?";
+const adAlgorithmVersion = 2;
 const maxTime = 28_800_000;
 const durationTolerance = 5000;
 const markerDurationTolerance = 10_000; // Same as TODB's runtime match tolerance.
@@ -350,6 +351,9 @@ app.post(
 		const db = c.env.DB!;
 		try {
 			if (input.kind === "ad_scan_complete") {
+				// Legacy scans must not shut down analysis on updated clients.
+				if (input.algorithmVersion !== adAlgorithmVersion)
+					return c.body(null, 202);
 				const duration = integer(input.durationMs, 1, maxTime);
 				if (duration === undefined)
 					return c.json({ error: "Invalid video duration" }, 400);
@@ -376,6 +380,21 @@ app.post(
 				) {
 					return c.json({ error: "Invalid ad segment" }, 400);
 				}
+				// Keep old readers working without publishing unverified reports.
+				if (input.algorithmVersion !== adAlgorithmVersion)
+					return c.body(null, 202);
+				const hits = integer(input.hitCount, 2, 1024);
+				const evidence = input.evidence;
+				if (
+					hits === undefined ||
+					(evidence !== "label" && evidence !== "promotion")
+				)
+					return c.json({ error: "Invalid ad evidence" }, 400);
+				if (
+					end - start < (evidence === "label" ? 4000 : 6000) ||
+					(evidence === "promotion" && duration - end <= 120000)
+				)
+					return c.json({ error: "Insufficient ad evidence" }, 422);
 				if (!(await isChineseSeries(db, key[0])))
 					return c.json({ error: "Ineligible series" }, 403);
 				await db
@@ -387,8 +406,10 @@ app.post(
 								AND duration_ms >= ?
 							ORDER BY abs(duration_ms - ?), duration_ms LIMIT 1), ?) AS duration
 					)
-					INSERT INTO screen_ad_segments (tmdb_id, season, episode, start_ms, end_ms, duration_ms)
-					SELECT ?, ?, ?, ?, ?, version.duration FROM version WHERE NOT EXISTS (
+					INSERT INTO screen_ad_segments (tmdb_id, season, episode, start_ms, end_ms, duration_ms, algorithm_version, evidence, hit_count)
+					SELECT ?, ?, ?, ?, ?, version.duration, ?, ?, ? FROM version
+                    WHERE (? = 'label' OR version.duration - ? > 120000)
+                    AND NOT EXISTS (
 						SELECT 1 FROM screen_ad_segments WHERE ${scope} AND duration_ms = version.duration
 							AND start_ms < ? AND end_ms > ?
 					)`)
@@ -402,6 +423,11 @@ app.post(
 						duration,
 						...key,
 						start,
+						end,
+						adAlgorithmVersion,
+						evidence,
+						hits,
+						evidence,
 						end,
 						...key,
 						end,
