@@ -2,7 +2,7 @@ import { publishBlock } from "../../../src/blocks/publish.js";
 import { fetchSubmitterToken } from "../lib/tmdb-discover.js";
 import { fetchNatureDocumentaries } from "../lib/tmdb-nature.js";
 
-const submissionId = "7bf95f85226b";
+const submissionId = "97773f34d6fd";
 const token = await fetchSubmitterToken(submissionId);
 
 await publishBlock({

@@ -26,6 +26,8 @@ export interface DiscoverFilter {
 	/** Comma-joined keyword ids (AND). */
 	with_keywords?: string;
 	sortBy?: string;
+	includeAdult?: boolean;
+	includeNullFirstAirDates?: boolean;
 	/** Minimum runtime in minutes (movies). Drops one-shots and featurettes. */
 	runtimeGte?: number;
 	/** Comma-joined genre ids to exclude. */
@@ -75,7 +77,9 @@ export async function fetchTmdbDiscoverItems(
 		if (filter.with_keywords) {
 			params.set("with_keywords", filter.with_keywords);
 		}
-		const extra: Record<string, string | number | undefined> = {
+		const extra: Record<string, string | number | boolean | undefined> = {
+			include_adult: filter.includeAdult,
+			include_null_first_air_dates: filter.includeNullFirstAirDates,
 			"with_runtime.gte": filter.runtimeGte,
 			without_genres: filter.withoutGenres,
 			"vote_count.gte": filter.voteCountGte,
