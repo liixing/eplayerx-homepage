@@ -4,6 +4,8 @@
 
 一个基于 [Hono](https://hono.dev/) 框架构建的媒体内容 API 服务，提供 TMDB API 代理和豆瓣热门内容爬取功能。
 
+开启「大陆优化」的客户端可通过 [动态线路配置](./docs/mainland-routes.md) 为 API 和海报共用一次 IP 测速。
+
 ## 🚀 部署
 
 ### Docker 部署（推荐）
