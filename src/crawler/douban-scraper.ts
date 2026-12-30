@@ -2,12 +2,12 @@
  * Douban scraper - fetch hot content via API
  */
 
+import { fetchGuduoDaily } from "./guduo.js";
+
 export interface DoubanItem {
   title: string;
 }
 
-const GUDUO_ANIMATION_BILLBOARD =
-  "https://d2.guduomedia.com/m/v3/billboard/list";
 const DOUBAN_RECENT_HOT_MOVIE =
   "https://m.douban.com/rexxar/api/v2/subject/recent_hot/movie";
 const DOUBAN_RECENT_HOT_TV =
@@ -41,28 +41,6 @@ interface SubjectCollectionResponse {
   items?: Array<{
     title: string;
   }>;
-}
-
-interface GuduoBillboardResponse {
-  code?: number;
-  data?: Array<{
-    name: string;
-  }>;
-}
-
-/** YYYY-MM-DD in Asia/Shanghai, minus calendar days. */
-function shanghaiYYYYMMDDMinusDays(daysBack: number): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-  }).formatToParts(new Date());
-  const y = Number(parts.find((p) => p.type === "year")?.value);
-  const mo = Number(parts.find((p) => p.type === "month")?.value);
-  const da = Number(parts.find((p) => p.type === "day")?.value);
-  const utc = Date.UTC(y, mo - 1, da - daysBack);
-  return new Date(utc).toISOString().slice(0, 10);
 }
 
 async function fetchDoubanRecentHot(options: {
@@ -220,48 +198,10 @@ export async function fetchDoubanJapaneseTVSeries(): Promise<DoubanItem[]> {
   return fetchDoubanSubjectCollection("tv_japanese");
 }
 
-/**
- * Hot animation: Guduo daily billboard (ALL_ANIME). Date steps back if latest day has no data yet.
- */
+/** Hot animation from Guduo's daily anime chart. */
 export async function fetchDoubanHotAnimation(): Promise<DoubanItem[]> {
   try {
-    for (let daysBack = 0; daysBack < 14; daysBack++) {
-      const date = shanghaiYYYYMMDDMinusDays(daysBack);
-      const params = new URLSearchParams({
-        type: "DAILY",
-        category: "ALL_ANIME",
-        date,
-        attach: "gdi",
-        orderTitle: "gdi",
-        platformId: "0",
-      });
-      const url = `${GUDUO_ANIMATION_BILLBOARD}?${params.toString()}`;
-      const response = await fetch(url, {
-        headers: {
-          ...HEADERS,
-          Referer: "https://d2.guduomedia.com/",
-        },
-      });
-
-      if (!response.ok) {
-        console.error(`Guduo billboard error: ${response.status}`);
-        continue;
-      }
-
-      const data = (await response.json()) as GuduoBillboardResponse;
-      if (data.code != null && data.code !== 0) {
-        continue;
-      }
-      const rows = data.data || [];
-      if (rows.length === 0) {
-        continue;
-      }
-
-      return rows.slice(0, 20).map((row) => ({
-        title: row.name.split(" ")[0],
-      }));
-    }
-    return [];
+    return await fetchGuduoDaily("ALL_ANIME");
   } catch (error) {
     console.error("Error fetching Guduo animation billboard:", error);
     return [];
