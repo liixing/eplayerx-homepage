@@ -23,7 +23,7 @@ export interface DiscoverFilter {
 	with_companies?: number;
 	/** Comma-joined genre ids (AND). */
 	with_genres?: string;
-	/** Comma-joined keyword ids (AND). */
+	/** Keyword ids joined by commas (AND) or pipes (OR). */
 	with_keywords?: string;
 	sortBy?: string;
 	includeAdult?: boolean;

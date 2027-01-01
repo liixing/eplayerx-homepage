@@ -9,7 +9,8 @@ export async function fetchNatureDocumentaries(
 		"tv",
 		{
 			with_genres: "99",
-			with_keywords: "221355",
+			// Nature, wildlife or animal documentary, plants, plant life or flora.
+			with_keywords: "221355|324404|305903|258138|234691|243655",
 			withoutGenres: "10763,10764,10767",
 			includeAdult: false,
 			includeNullFirstAirDates: false,

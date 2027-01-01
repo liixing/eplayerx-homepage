@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fetchNatureDocumentaries } from "./tmdb-nature.js";
 
-test("nature TV takes five pages in popularity order without a minimum year", async () => {
+test("nature TV matches any nature keyword across five pages in popularity order", async () => {
 	const originalFetch = globalThis.fetch;
 	try {
 		let pages = 0;
@@ -13,7 +13,7 @@ test("nature TV takes five pages in popularity order without a minimum year", as
 				page: String(++pages),
 				language: "zh-CN",
 				with_genres: "99",
-				with_keywords: "221355",
+				with_keywords: "221355|324404|305903|258138|234691|243655",
 				without_genres: "10763,10764,10767",
 				include_adult: "false",
 				include_null_first_air_dates: "false",
